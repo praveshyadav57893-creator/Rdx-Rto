@@ -1,15 +1,12 @@
 # =====================================================================
-#  RDX KING — VAHAN API CONTROL PANEL  v4.0 COMPLETE
+#  RDX KING — VAHAN API CONTROL PANEL  v4.6 BUG-FIXED LIGHT EDITION
 #  Telegram @itzrdxking | Join RDXBIO2
-#  Features: API keys, upgrades, expiry, rotation, cron, CSV export,
-#            Telegram webhooks, audit log, analytics, theme toggle,
-#            status page, Swagger docs
 # =====================================================================
 from flask import (Flask, request, jsonify, render_template_string,
                    session, redirect, url_for, Response)
 from flask_caching import Cache
-import requests, re, time, logging, os, random, secrets, hashlib, json, csv, io
-from datetime import datetime, timedelta
+import requests, re, time, logging, os, secrets, hashlib, json, csv, io
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from collections import defaultdict
 
@@ -25,31 +22,41 @@ logger = logging.getLogger(__name__)
 REDIS_URL = os.environ.get("UPSTASH_REDIS_URL")
 if REDIS_URL:
     import redis as _redis
-    r = _redis.from_url(REDIS_URL, decode_responses=True)
+    r = _redis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_timeout=5,
+        socket_connect_timeout=5,
+    )
     logger.info("Redis connected")
 else:
-    r = None
     _mem = defaultdict(dict)
     class _MemRedis:
         def get(self, k): return _mem[k].get("v")
-        def set(self, k, v, ex=None): _mem[k] = {"v": v}
-        def setex(self, k, t, v): _mem[k] = {"v": v}
+        def set(self, k, v, ex=None): _mem[k] = {"v": str(v)}
+        def setex(self, k, t, v): _mem[k] = {"v": str(v)}
         def delete(self, k): _mem.pop(k, None)
         def incr(self, k):
-            c = int(_mem[k].get("v", 0)) + 1; _mem[k]["v"] = c; return c
+            c = int(_mem[k].get("v", 0)) + 1
+            _mem[k]["v"] = str(c)
+            return c
         def expire(self, k, t): pass
         def keys(self, pat="*"):
-            import fnmatch; return [k for k in _mem if fnmatch.fnmatch(k, pat)]
+            import fnmatch
+            return [k for k in _mem if fnmatch.fnmatch(k, pat)]
         def hset(self, n, k=None, v=None, mapping=None):
             _mem.setdefault(n, {}).setdefault("v", {})
-            if mapping: _mem[n]["v"].update(mapping)
-            elif k is not None: _mem[n]["v"][k] = v
+            if mapping:
+                for mk, mv in mapping.items():
+                    _mem[n]["v"][mk] = str(mv)
+            elif k is not None:
+                _mem[n]["v"][k] = str(v)
         def hgetall(self, n): return dict(_mem.get(n, {}).get("v", {}))
         def hget(self, n, k): return _mem.get(n, {}).get("v", {}).get(k)
         def hdel(self, n, k): _mem.get(n, {}).get("v", {}).pop(k, None)
         def lpush(self, n, v):
             _mem.setdefault(n, {}).setdefault("v", [])
-            _mem[n]["v"].insert(0, v)
+            _mem[n]["v"].insert(0, str(v))
         def ltrim(self, n, s, e):
             if n in _mem and isinstance(_mem[n]["v"], list):
                 _mem[n]["v"] = _mem[n]["v"][s:e+1]
@@ -63,52 +70,72 @@ else:
 
 cache = Cache(app, config={'CACHE_TYPE': 'SimpleCache', 'CACHE_DEFAULT_TIMEOUT': 3600})
 
+def _safe_int(val, default, min_val=None, max_val=None):
+    try:
+        n = int(float(val))
+    except (TypeError, ValueError):
+        n = default
+    if min_val is not None and n < min_val:
+        n = min_val
+    if max_val is not None and n > max_val:
+        n = max_val
+    return n
+
+def _utc_now():
+    return datetime.now(timezone.utc)
+
 # =====================================================================
 #  SETTINGS
 # =====================================================================
 DEFAULT_SETTINGS = {
-    "api_url":    "https://chass-id-info.princewebz.workers.dev/info?vehicle=",
-    "timeout":    "8",
-    "retries":    "2",
-    "rate_min":   "20",
-    "rate_5min":  "30",
-    "block_hours": "24",
-    "cookie_jsessionid":  "",
+    "api_url":             "https://chass-id-info.princewebz.workers.dev/info?vehicle=",
+    "timeout":             "8",
+    "retries":             "2",
+    "rate_min":            "20",
+    "rate_5min":           "30",
+    "block_hours":         "24",
+    "cookie_jsessionid":   "",
     "cookie_serverid_175": "",
     "cookie_serverid_135": "",
-    "site_title": "RDX KING API",
-    "brand_name": "RDX KING",
-    "telegram":   "@itzrdxking",
-    "join_link":  "RDXBIO2",
-    "maintenance": "0",
-    "default_key_days": "30",
+    "site_title":          "RDX KING API",
+    "brand_name":          "RDX KING",
+    "telegram":            "@itzrdxking",
+    "join_link":           "RDXBIO2",
+    "maintenance":         "0",
+    "default_key_days":    "30",
 }
 
 def settings():
     s = dict(DEFAULT_SETTINGS)
     for k in DEFAULT_SETTINGS:
         v = r.hget("config", k)
-        if v is not None: s[k] = v
+        if v is not None:
+            s[k] = v
     return s
 
 def save_settings(patch: dict):
+    if not isinstance(patch, dict):
+        return
     for k, v in patch.items():
-        if k in DEFAULT_SETTINGS:
-            r.hset("config", k, str(v))
+        if k in DEFAULT_SETTINGS and v is not None:
+            r.hset("config", k, str(v).strip())
 
 # =====================================================================
 #  AUDIT LOG
 # =====================================================================
 def audit(action, detail=""):
-    entry = json.dumps({
-        "ts": datetime.utcnow().isoformat(),
-        "action": action,
-        "detail": detail,
-        "by": session.get("admin", False) and "admin" or "system",
-        "ip": request.remote_addr if request else ""
-    })
-    r.lpush("audit_log", entry)
-    r.ltrim("audit_log", 0, 499)
+    try:
+        entry = json.dumps({
+            "ts": _utc_now().isoformat(),
+            "action": str(action),
+            "detail": str(detail),
+            "by": "admin" if session.get("admin") else "system",
+            "ip": request.remote_addr if request else ""
+        })
+        r.lpush("audit_log", entry)
+        r.ltrim("audit_log", 0, 499)
+    except Exception as e:
+        logger.warning(f"audit err: {e}")
 
 # =====================================================================
 #  TELEGRAM NOTIFY
@@ -116,19 +143,27 @@ def audit(action, detail=""):
 def tg_notify(text: str):
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat: return
+    if not token or not chat:
+        return
     try:
-        requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                      json={"chat_id": chat, "text": text,
-                            "parse_mode": "HTML", "disable_web_page_preview": True},
-                      timeout=4)
+        requests.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json={
+                "chat_id": chat,
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=4,
+        )
     except Exception as e:
         logger.warning(f"tg: {e}")
 
 # =====================================================================
 #  API KEY HELPERS
 # =====================================================================
-def _hash(key): return hashlib.sha256(key.encode()).hexdigest()
+def _hash(key):
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 PLAN_LIMITS = {"free": 100, "basic": 1000, "pro": 10000, "unlimited": 999999}
 
@@ -136,38 +171,57 @@ def create_key(label, plan="free", limit=100, notes="", days=None):
     raw = "rdx_" + secrets.token_urlsafe(24)
     kid = secrets.token_hex(8)
     if days is None:
-        days = int(settings().get("default_key_days", 30))
-    expires = ""
-    if days and days > 0:
-        expires = (datetime.utcnow() + timedelta(days=days)).isoformat()
+        days = _safe_int(settings().get("default_key_days", 30), 30, 0, 36500)
+    else:
+        days = _safe_int(days, 30, 0, 36500)
+    limit = _safe_int(limit, PLAN_LIMITS.get(plan, 100), 1, 9999999)
+    now_dt = _utc_now()
+    expires = (now_dt + timedelta(days=days)).isoformat() if days > 0 else ""
     r.hset(f"apikey:{kid}", mapping={
-        "hash": _hash(raw), "label": label, "plan": plan,
-        "daily_limit": str(limit), "active": "1", "notes": notes,
-        "created": datetime.utcnow().isoformat(),
+        "hash": _hash(raw),
+        "label": label,
+        "plan": plan,
+        "daily_limit": str(limit),
+        "active": "1",
+        "notes": notes,
+        "created": now_dt.isoformat(),
         "expires_at": expires,
-        "last_used": "", "total_requests": "0",
+        "last_used": "",
+        "total_requests": "0",
     })
     r.hset("apikey_index", kid, label)
     audit("key.create", f"{label} plan={plan} days={days}")
-    tg_notify(f"🔑 <b>New API Key</b>\nLabel: <code>{label}</code>\nPlan: {plan}\nLimit: {limit}/day\nExpires: {expires[:10] if expires else 'never'}")
+    tg_notify(
+        f"🔑 <b>New API Key</b>\nLabel: <code>{label}</code>\n"
+        f"Plan: {plan}\nLimit: {limit}/day\n"
+        f"Expires: {expires[:10] if expires else 'never'}"
+    )
     return raw, kid
 
 def lookup_key(raw):
-    if not raw: return None
-    h = _hash(raw)
+    if not raw or not isinstance(raw, str):
+        return None
+    h = _hash(raw.strip())
     for kid in r.hgetall("apikey_index").keys():
         d = r.hgetall(f"apikey:{kid}")
-        if d and d.get("hash") == h: return kid, d
+        if d and d.get("hash") == h:
+            return kid, d
     return None
 
 def is_expired(d):
-    exp = d.get("expires_at", "")
-    if not exp: return False
+    exp = (d or {}).get("expires_at", "")
+    if not exp:
+        return False
     try:
-        return datetime.fromisoformat(exp) < datetime.utcnow()
-    except: return False
+        dt = datetime.fromisoformat(exp)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt < _utc_now()
+    except Exception:
+        return False
 
-def today(kid): return f"usage:{kid}:{datetime.utcnow().strftime('%Y-%m-%d')}"
+def today(kid):
+    return f"usage:{kid}:{_utc_now().strftime('%Y-%m-%d')}"
 
 # =====================================================================
 #  AUTH DECORATORS
@@ -177,36 +231,64 @@ def require_api_key(f):
     def w(*a, **k):
         s = settings()
         if s["maintenance"] == "1":
-            return jsonify({"error": "Maintenance mode", "brand": s["brand_name"],
-                            "telegram": s["telegram"]}), 503
+            return jsonify({
+                "error": "Maintenance mode",
+                "brand": s["brand_name"],
+                "telegram": s["telegram"],
+            }), 503
         raw = request.headers.get("X-API-Key") or request.args.get("api_key")
         found = lookup_key(raw)
         if not found:
-            return jsonify({"error": "Invalid or missing API key",
-                            "hint": "Pass X-API-Key header",
-                            "brand": s["brand_name"], "telegram": s["telegram"]}), 401
+            return jsonify({
+                "error": "Invalid or missing API key",
+                "hint": "Pass X-API-Key header",
+                "brand": s["brand_name"],
+                "telegram": s["telegram"],
+            }), 401
         kid, d = found
         if is_expired(d):
             r.hset(f"apikey:{kid}", "active", "0")
             return jsonify({"error": "API key expired", "telegram": s["telegram"]}), 403
         if d.get("active") != "1":
             return jsonify({"error": "API key disabled", "telegram": s["telegram"]}), 403
+
         uk = today(kid)
-        used = int(r.get(uk) or 0)
-        lim = int(d.get("daily_limit", 100))
+        used = _safe_int(r.get(uk), 0, 0)
+        lim = _safe_int(d.get("daily_limit"), 100, 1)
         if used >= lim:
-            return jsonify({"error": "Daily quota exceeded",
-                            "limit": lim, "used": used}), 429
-        mk = f"rl:{kid}:{int(time.time()//60)}"
-        if int(r.incr(mk)) == 1: r.expire(mk, 120)
-        if int(r.get(mk)) > int(s["rate_min"]):
+            return jsonify({
+                "error": "Daily quota exceeded",
+                "limit": lim,
+                "used": used,
+            }), 429
+
+        rate_min = _safe_int(s["rate_min"], 20, 1)
+        rate_5min = _safe_int(s["rate_5min"], 30, 1)
+        bucket_min = int(time.time() // 60)
+        mk = f"rl:{kid}:{bucket_min}"
+        cur_min = _safe_int(r.incr(mk), 1)
+        if cur_min == 1:
+            r.expire(mk, 120)
+        if cur_min > rate_min:
             return jsonify({"error": "Rate limit (per-minute)"}), 429
-        r.incr(uk); r.expire(uk, 90000)
-        r.hset(f"apikey:{kid}", "last_used", datetime.utcnow().isoformat())
-        r.hset(f"apikey:{kid}", "total_requests",
-               str(int(d.get("total_requests", 0)) + 1))
-        an_key = f"analytics:{datetime.utcnow().strftime('%Y-%m-%d')}"
-        r.incr(an_key); r.expire(an_key, 86400 * 8)
+
+        burst_5m = 0
+        for i in range(5):
+            burst_5m += _safe_int(r.get(f"rl:{kid}:{bucket_min - i}"), 0)
+        if burst_5m > rate_5min:
+            return jsonify({"error": "Rate limit (per-5min burst)"}), 429
+
+        r.incr(uk)
+        r.expire(uk, 90000)
+        now_iso = _utc_now().isoformat()
+        total_req = _safe_int(d.get("total_requests"), 0, 0) + 1
+        r.hset(f"apikey:{kid}", mapping={
+            "last_used": now_iso,
+            "total_requests": str(total_req),
+        })
+        an_key = f"analytics:{_utc_now().strftime('%Y-%m-%d')}"
+        r.incr(an_key)
+        r.expire(an_key, 86400 * 8)
         request.api_key_id = kid
         return f(*a, **k)
     return w
@@ -225,64 +307,92 @@ def admin_required(f):
 #  SCRAPING
 # =====================================================================
 def extract_vs(t):
-    for p in [r'name="javax\.faces\.ViewState"[^>]*value="([^"]+)"',
-              r'ViewState:0">(.*?)</update>']:
+    for p in [
+        r'name="javax\.faces\.ViewState"[^>]*value="([^"]+)"',
+        r'ViewState:0">(.*?)</update>',
+    ]:
         m = re.search(p, t, re.DOTALL)
-        if m: return m.group(1).strip()
+        if m:
+            return m.group(1).strip()
     return None
 
 def extract_mobile(t):
     for m in re.findall(r'\b([6-9]\d{9})\b', t):
-        if not m.startswith(('60', '70')): return m
+        if not m.startswith(('60', '70')):
+            return m
     return None
 
 def fetch_chassis(rc):
     s = settings()
-    for _ in range(int(s["retries"])):
+    retries = _safe_int(s["retries"], 2, 1, 5)
+    timeout = _safe_int(s["timeout"], 8, 2, 30)
+    api_url = s["api_url"]
+    for _ in range(retries):
         try:
-            resp = requests.get(s["api_url"] + rc, timeout=int(s["timeout"]),
-                                headers={"User-Agent": "Mozilla/5.0"})
+            resp = requests.get(
+                api_url + rc,
+                timeout=timeout,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
             d = resp.json()
-            if d.get("statusCode") != 200: continue
-            ch = d.get("response", {}).get("chassis", "")
-            if not ch or ch == "N/A": continue
-            return ch[-5:], d.get("response", {})
+            if d.get("statusCode") != 200:
+                continue
+            det = d.get("response") or {}
+            ch = str(det.get("chassis") or "").strip()
+            if not ch or ch.upper() == "N/A":
+                continue
+            return ch[-5:], det
         except Exception as e:
-            logger.error(f"chassis: {e}"); time.sleep(0.5)
+            logger.error(f"chassis: {e}")
+            time.sleep(0.5)
     return None, None
 
 def fetch_mobile(rc, last5):
     s = settings()
+    timeout = _safe_int(s["timeout"], 8, 2, 30)
     try:
         ses = requests.Session()
-        for name, val in [("JSESSIONID", s["cookie_jsessionid"]),
-                          ("SERVERID_175", s["cookie_serverid_175"]),
-                          ("SERVERID_135", s["cookie_serverid_135"])]:
-            if val: ses.cookies.set(name, val)
+        for name, val in [
+            ("JSESSIONID", s["cookie_jsessionid"]),
+            ("SERVERID_175", s["cookie_serverid_175"]),
+            ("SERVERID_135", s["cookie_serverid_135"]),
+        ]:
+            if val:
+                ses.cookies.set(name, val)
         ses.headers.update({"User-Agent": "Mozilla/5.0"})
-        r0 = ses.get("https://vahan.parivahan.gov.in/vahanservice/vahan/ui/statevalidation/homepage.xhtml",
-                     timeout=int(s["timeout"]))
+        r0 = ses.get(
+            "https://vahan.parivahan.gov.in/vahanservice/vahan/ui/statevalidation/homepage.xhtml",
+            timeout=timeout,
+        )
         vs = extract_vs(r0.text)
-        if not vs: return None
-        resp = ses.post("https://vahan.parivahan.gov.in/vahanservice/vahan/ui/balanceservice/form_reschedule_fitness.xhtml",
-            headers={"Accept": "application/xml, text/xml, */*; q=0.01",
-                     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                     "Faces-Request": "partial/ajax",
-                     "X-Requested-With": "XMLHttpRequest",
-                     "Origin": "https://vahan.parivahan.gov.in"},
-            data={"javax.faces.partial.ajax": "true",
-                  "javax.faces.source": "balanceFeesFine:validate_dtls",
-                  "javax.faces.partial.execute": "@all",
-                  "javax.faces.partial.render": "balanceFeesFine:auth_panel",
-                  "balanceFeesFine:validate_dtls": "balanceFeesFine:validate_dtls",
-                  "balanceFeesFine": "balanceFeesFine",
-                  "balanceFeesFine:tf_reg_no": rc,
-                  "balanceFeesFine:tf_chasis_no": last5,
-                  "javax.faces.ViewState": vs},
-            timeout=int(s["timeout"]))
+        if not vs:
+            return None
+        resp = ses.post(
+            "https://vahan.parivahan.gov.in/vahanservice/vahan/ui/balanceservice/form_reschedule_fitness.xhtml",
+            headers={
+                "Accept": "application/xml, text/xml, */*; q=0.01",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "Faces-Request": "partial/ajax",
+                "X-Requested-With": "XMLHttpRequest",
+                "Origin": "https://vahan.parivahan.gov.in",
+            },
+            data={
+                "javax.faces.partial.ajax": "true",
+                "javax.faces.source": "balanceFeesFine:validate_dtls",
+                "javax.faces.partial.execute": "@all",
+                "javax.faces.partial.render": "balanceFeesFine:auth_panel",
+                "balanceFeesFine:validate_dtls": "balanceFeesFine:validate_dtls",
+                "balanceFeesFine": "balanceFeesFine",
+                "balanceFeesFine:tf_reg_no": rc,
+                "balanceFeesFine:tf_chasis_no": last5,
+                "javax.faces.ViewState": vs,
+            },
+            timeout=timeout,
+        )
         return extract_mobile(resp.text)
     except Exception as e:
-        logger.error(f"mobile: {e}"); return None
+        logger.error(f"mobile: {e}")
+        return None
 
 # =====================================================================
 #  PUBLIC API
@@ -290,37 +400,55 @@ def fetch_mobile(rc, last5):
 @app.route("/info", methods=["GET"])
 @require_api_key
 def info():
-    s = settings(); start = time.time()
+    s = settings()
+    start = time.time()
     v = re.sub(r'[^A-Z0-9]', '', request.args.get("vehicle", "").strip().upper())
     if not v or len(v) < 4:
         return jsonify({"error": "Valid vehicle required"}), 400
+
+    refresh_flag = str(request.args.get("refresh", "")).strip().lower() in ("1", "true", "yes")
     ck = f"veh_{v}"
-    cached = cache.get(ck)
-    if cached:
-        cached["cached"] = True
-        cached["response_time"] = round(time.time()-start, 2)
-        cached["brand"] = s["brand_name"]; cached["telegram"] = s["telegram"]
-        return jsonify(cached)
+    cached = None if refresh_flag else cache.get(ck)
+    if isinstance(cached, dict):
+        out = dict(cached)
+        out["cached"] = True
+        out["response_time"] = round(time.time() - start, 2)
+        out["brand"] = s["brand_name"]
+        out["telegram"] = s["telegram"]
+        out["join"] = s["join_link"]
+        return jsonify(out)
+
     last5, det = fetch_chassis(v)
-    if not last5:
-        return jsonify({"error": "Vehicle not found", "reg_no": v,
-                        "brand": s["brand_name"], "telegram": s["telegram"],
-                        "response_time": round(time.time()-start, 2)}), 404
+    if not last5 or not isinstance(det, dict):
+        return jsonify({
+            "error": "Vehicle not found",
+            "reg_no": v,
+            "brand": s["brand_name"],
+            "telegram": s["telegram"],
+            "response_time": round(time.time() - start, 2),
+        }), 404
+
     mob = fetch_mobile(v, last5)
     out = {
-        "reg_no": v, "chassis": det.get("chassis"),
-        "chassis_last5": last5, "engine": det.get("engine"),
-        "mobile": mob or "Not Available", "mobile_found": bool(mob),
+        "reg_no": v,
+        "chassis": det.get("chassis"),
+        "chassis_last5": last5,
+        "engine": det.get("engine"),
+        "mobile": mob or "Not Available",
+        "mobile_found": bool(mob),
         "manufacturer": det.get("manufacturer"),
         "vehicle_model": det.get("vehicle"),
-        "reg_date": det.get("regDate"), "fuel_type": det.get("fuelType"),
+        "reg_date": det.get("regDate"),
+        "fuel_type": det.get("fuelType"),
         "cubic_capacity": det.get("cubicCapacity"),
         "owner_name": det.get("owner"),
         "vehicle_class": det.get("vehicleClass"),
         "status": det.get("status"),
-        "response_time": round(time.time()-start, 2),
-        "cached": False, "brand": s["brand_name"],
-        "telegram": s["telegram"], "join": s["join_link"],
+        "response_time": round(time.time() - start, 2),
+        "cached": False,
+        "brand": s["brand_name"],
+        "telegram": s["telegram"],
+        "join": s["join_link"],
     }
     cache.set(ck, out, timeout=3600 if mob else 300)
     return jsonify(out)
@@ -331,75 +459,101 @@ def info():
 @app.before_request
 def _status_middleware():
     if request.path == "/info" and request.method == "GET":
-        r.incr(f"live:{int(time.time() // 60)}")
+        try:
+            r.incr(f"live:{int(time.time() // 60)}")
+        except Exception:
+            pass
         request._status_start = time.time()
 
 @app.after_request
 def _status_after(resp):
     if request.path == "/info" and hasattr(request, "_status_start"):
-        ms = (time.time() - request._status_start) * 1000
-        r.lpush("latency_samples", str(int(ms)))
-        r.ltrim("latency_samples", 0, 999)
+        try:
+            ms = max(0, int((time.time() - request._status_start) * 1000))
+            r.lpush("latency_samples", str(ms))
+            r.ltrim("latency_samples", 0, 999)
+        except Exception:
+            pass
     return resp
 
 # =====================================================================
 #  STATUS HELPERS
 # =====================================================================
 def record_uptime_beat(ok: bool):
-    day = datetime.utcnow().strftime('%Y-%m-%d')
-    hour = datetime.utcnow().strftime('%Y-%m-%dT%H')
-    r.incr(f"uptime_total:{day}"); r.expire(f"uptime_total:{day}", 86400 * 31)
-    if ok: r.incr(f"uptime:{day}"); r.expire(f"uptime:{day}", 86400 * 31)
+    now_dt = _utc_now()
+    day = now_dt.strftime('%Y-%m-%d')
+    hour = now_dt.strftime('%Y-%m-%dT%H')
+    r.incr(f"uptime_total:{day}")
+    r.expire(f"uptime_total:{day}", 86400 * 31)
+    if ok:
+        r.incr(f"uptime:{day}")
+        r.expire(f"uptime:{day}", 86400 * 31)
     r.incr(f"hourly:{hour}")
     r.expire(f"hourly:{hour}", 86400 * 2)
 
 def latency_percentiles():
     raw = r.lrange("latency_samples", 0, 999)
-    if not raw: return {"p50": 0, "p95": 0, "p99": 0, "count": 0}
-    vals = sorted(int(x) for x in raw)
+    if not raw:
+        return {"p50": 0, "p95": 0, "p99": 0, "count": 0}
+    vals = sorted(_safe_int(x, 0, 0) for x in raw)
     def pct(p):
         idx = int(len(vals) * p)
         return vals[min(idx, len(vals) - 1)]
-    return {"p50": pct(0.50), "p95": pct(0.95), "p99": pct(0.99),
-            "count": len(vals)}
+    return {
+        "p50": pct(0.50),
+        "p95": pct(0.95),
+        "p99": pct(0.99),
+        "count": len(vals),
+    }
 
 def get_uptime_stats():
+    now_dt = _utc_now()
     out = {}
     for label, days in [("24h", 1), ("7d", 7), ("30d", 30)]:
-        total = 0; ok = 0
+        total = 0
+        ok = 0
         for i in range(days):
-            d = (datetime.utcnow() - timedelta(days=i)).strftime('%Y-%m-%d')
-            total += int(r.get(f"uptime_total:{d}") or 0)
-            ok += int(r.get(f"uptime:{d}") or 0)
+            d = (now_dt - timedelta(days=i)).strftime('%Y-%m-%d')
+            total += _safe_int(r.get(f"uptime_total:{d}"), 0, 0)
+            ok += _safe_int(r.get(f"uptime:{d}"), 0, 0)
         out[label] = round((ok / total * 100) if total else 100.0, 2)
     return out
 
 def get_live_requests():
     now = time.time()
-    live_1min = int(r.get(f"live:{int(now // 60)}") or 0)
-    live_5min = 0
-    for i in range(5):
-        live_5min += int(r.get(f"live:{int(now // 60) - i}") or 0)
-    today_total = int(r.get(f"analytics:{datetime.utcnow().strftime('%Y-%m-%d')}") or 0)
+    cur_min = int(now // 60)
+    live_1min = _safe_int(r.get(f"live:{cur_min}"), 0, 0)
+    live_5min = sum(_safe_int(r.get(f"live:{cur_min - i}"), 0, 0) for i in range(5))
+    today_total = _safe_int(r.get(f"analytics:{_utc_now().strftime('%Y-%m-%d')}"), 0, 0)
     return {"1min": live_1min, "5min": live_5min, "today": today_total}
 
 def check_api_health():
     ck = "health_ping_cache"
     cached = cache.get(ck)
-    if cached is not None: return cached
+    if cached is not None:
+        return cached
     try:
         s = settings()
         start = time.time()
-        resp = requests.get(s["api_url"] + "DL9C0001", timeout=4,
-                            headers={"User-Agent": "RDX-HealthCheck"})
+        resp = requests.get(
+            s["api_url"] + "DL9C0001",
+            timeout=4,
+            headers={"User-Agent": "RDX-HealthCheck"},
+        )
         elapsed = round((time.time() - start) * 1000)
         ok = resp.status_code == 200
-        result = {"ok": ok, "latency_ms": elapsed,
-                  "checked_at": datetime.utcnow().isoformat()}
+        result = {
+            "ok": ok,
+            "latency_ms": elapsed,
+            "checked_at": _utc_now().isoformat(),
+        }
     except Exception as e:
-        result = {"ok": False, "latency_ms": None,
-                  "checked_at": datetime.utcnow().isoformat(),
-                  "error": str(e)[:100]}
+        result = {
+            "ok": False,
+            "latency_ms": None,
+            "checked_at": _utc_now().isoformat(),
+            "error": str(e)[:100],
+        }
     cache.set(ck, result, timeout=60)
     return result
 
@@ -409,56 +563,87 @@ def check_api_health():
 @app.route("/health")
 def health():
     record_uptime_beat(True)
-    return jsonify({"status": "ok", "brand": settings()["brand_name"],
-                    "time": datetime.utcnow().isoformat(),
-                    "redis": bool(REDIS_URL)})
+    return jsonify({
+        "status": "ok",
+        "brand": settings()["brand_name"],
+        "time": _utc_now().isoformat(),
+        "redis": bool(REDIS_URL),
+    })
 
 @app.route("/")
 def root():
     s = settings()
-    return Response(f"""<html><head><title>{s['site_title']}</title>
-<style>body{{font-family:system-ui;background:#0a0a0a;color:#eee;
-display:grid;place-items:center;height:100vh;margin:0;text-align:center}}
-h1{{font-size:48px;background:linear-gradient(90deg,#f59e0b,#ef4444,#8b5cf6);
--webkit-background-clip:text;-webkit-text-fill-color:transparent}}
-a{{color:#f59e0b}}code{{background:#1a1a1a;padding:3px 8px;border-radius:4px}}
-.links{{margin-top:24px;display:flex;gap:16px;justify-content:center;flex-wrap:wrap}}
-.links a{{background:#1a1a1a;padding:10px 18px;border-radius:8px;text-decoration:none}}
-</style></head><body><div><h1>👑 {s['brand_name']}</h1>
-<p>VAHAN Vehicle Info API</p>
-<p>Telegram: <a href="https://t.me/{s['telegram'].lstrip('@')}">{s['telegram']}</a>
-&nbsp;|&nbsp; Join: <b>{s['join_link']}</b></p>
-<p style="margin-top:30px"><code>GET /info?vehicle=DL9C0001</code><br>
-Header: <code>X-API-Key: rdx_...</code></p>
-<div class="links">
-<a href="/docs">📚 API Docs</a>
-<a href="/status">📊 Status</a>
-<a href="/admin/login">🔐 Admin</a>
+    tg_clean = s["telegram"].lstrip("@")
+    return Response(f"""<!DOCTYPE html><html><head><title>{s['site_title']}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+<style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{font-family:'Plus Jakarta Sans',sans-serif;background:#f8fafc;color:#0f172a;
+display:grid;place-items:center;min-height:100vh;padding:24px;
+background-image:radial-gradient(#cbd5e1 1px,transparent 1px);background-size:24px 24px}}
+.hero-card{{background:#ffffff;border:1px solid #e2e8f0;border-radius:20px;padding:44px 36px;
+max-width:560px;width:100%;text-align:center;box-shadow:0 20px 40px -15px rgba(15,23,42,.08)}}
+.pill{{display:inline-flex;align-items:center;gap:6px;background:#eef2ff;color:#4f46e5;
+border:1px solid #c7d2fe;padding:6px 14px;border-radius:999px;font-size:12px;font-weight:700;margin-bottom:18px}}
+h1{{font-size:36px;font-weight:800;color:#0f172a;letter-spacing:-0.8px;margin-bottom:8px}}
+.sub{{color:#64748b;font-size:15px;margin-bottom:24px}}
+.code-box{{background:#f1f5f9;border:1px solid #e2e8f0;border-radius:12px;padding:16px;
+font-family:'JetBrains Mono',monospace;font-size:13px;color:#1e293b;text-align:left;margin-bottom:26px;line-height:1.7}}
+.code-box span{{color:#4f46e5;font-weight:600}}
+.links{{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}}
+.btn{{padding:12px 14px;border-radius:10px;text-decoration:none;font-weight:700;font-size:13px;
+transition:all .15s;display:inline-flex;align-items:center;justify-content:center;gap:6px}}
+.btn-blue{{background:#4f46e5;color:#fff;box-shadow:0 4px 12px rgba(79,70,229,.25)}}
+.btn-blue:hover{{background:#4338ca;transform:translateY(-1px)}}
+.btn-green{{background:#10b981;color:#fff;box-shadow:0 4px 12px rgba(16,185,129,.25)}}
+.btn-green:hover{{background:#059669;transform:translateY(-1px)}}
+.btn-slate{{background:#0f172a;color:#fff;box-shadow:0 4px 12px rgba(15,23,42,.2)}}
+.btn-slate:hover{{background:#1e293b;transform:translateY(-1px)}}
+.foot{{margin-top:24px;padding-top:18px;border-top:1px solid #f1f5f9;font-size:13px;color:#64748b}}
+.foot a{{color:#4f46e5;text-decoration:none;font-weight:700}}
+@media(max-width:480px){{.links{{grid-template-columns:1fr}}}}
+</style></head><body><div class="hero-card">
+<div class="pill">⚡ Enterprise VAHAN REST API</div>
+<h1>👑 {s['brand_name']}</h1>
+<p class="sub">High-speed Vehicle Chassis, Owner & Mobile Lookup Gateway</p>
+<div class="code-box">
+  <div><span>GET</span> /info?vehicle=DL9C0001</div>
+  <div><span>Header:</span> X-API-Key: rdx_live_...</div>
 </div>
+<div class="links">
+  <a href="/docs" class="btn btn-blue">📚 API Docs</a>
+  <a href="/status" class="btn btn-green">📊 Live Status</a>
+  <a href="/admin/login" class="btn btn-slate">🔐 Admin Panel</a>
+</div>
+<div class="foot">Telegram: <a href="https://t.me/{tg_clean}">{s['telegram']}</a>
+&nbsp;·&nbsp; Channel: <b>{s['join_link']}</b></div>
 </div></body></html>""", mimetype="text/html")
 
 @app.route("/status")
 def status_page():
     s = settings()
+    tg_clean = s["telegram"].lstrip("@")
     html = (STATUS_HTML
             .replace("__BRAND__", s["brand_name"])
-            .replace("__TG__", s["telegram"].lstrip('@'))
-            .replace("__TGCLEAN__", s["telegram"].lstrip('@'))
+            .replace("__TG__", tg_clean)
+            .replace("__TGCLEAN__", tg_clean)
             .replace("__JOIN__", s["join_link"]))
     return Response(html, mimetype="text/html")
 
 @app.route("/status.json")
 def status_json():
-    keys = r.hgetall("apikey_index").keys()
+    keys = list(r.hgetall("apikey_index").keys())
     active = 0
     for kid in keys:
         d = r.hgetall(f"apikey:{kid}")
         if d and d.get("active") == "1" and not is_expired(d):
             active += 1
+    now_dt = _utc_now()
     hourly = []
     for i in range(23, -1, -1):
-        h = (datetime.utcnow() - timedelta(hours=i)).strftime('%Y-%m-%dT%H')
-        hourly.append({"hour": h, "count": int(r.get(f"hourly:{h}") or 0)})
+        h = (now_dt - timedelta(hours=i)).strftime('%Y-%m-%dT%H')
+        hourly.append({"hour": h, "count": _safe_int(r.get(f"hourly:{h}"), 0, 0)})
     return jsonify({
         "api_health": check_api_health(),
         "live": get_live_requests(),
@@ -468,66 +653,64 @@ def status_json():
         "active_keys": active,
         "total_keys": len(keys),
         "brand": settings()["brand_name"],
-        "time": datetime.utcnow().isoformat(),
+        "time": now_dt.isoformat(),
     })
 
 # =====================================================================
 #  LOGIN
 # =====================================================================
 LOGIN_HTML = """
-<!DOCTYPE html><html><head><title>RDX KING — Login</title>
-<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700;900&family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+<!DOCTYPE html><html><head><title>RDX KING — Admin Sign In</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:'Inter',sans-serif;background:#0a0a0f;color:#e2e8f0;
-display:grid;place-items:center;height:100vh;overflow:hidden}
-body::before{content:'';position:fixed;inset:0;
-background:radial-gradient(circle at 20% 30%,rgba(245,158,11,.15),transparent 50%),
-radial-gradient(circle at 80% 70%,rgba(139,92,246,.15),transparent 50%);
-animation:shift 15s ease-in-out infinite alternate}
-@keyframes shift{100%{transform:scale(1.2) rotate(5deg)}}
-.card{position:relative;background:rgba(15,15,25,.85);backdrop-filter:blur(20px);
-border:1px solid rgba(245,158,11,.3);border-radius:20px;padding:48px 40px;
-width:380px;box-shadow:0 20px 60px rgba(0,0,0,.7),0 0 60px rgba(245,158,11,.15)}
-.logo{font-family:'Orbitron',sans-serif;font-size:32px;font-weight:900;text-align:center;
-background:linear-gradient(135deg,#f59e0b,#ef4444,#8b5cf6);
--webkit-background-clip:text;-webkit-text-fill-color:transparent;
-letter-spacing:2px;margin-bottom:8px}
-.sub{text-align:center;color:#64748b;font-size:12px;letter-spacing:3px;
-text-transform:uppercase;margin-bottom:36px}
-label{display:block;font-size:12px;color:#94a3b8;margin-bottom:6px;
-text-transform:uppercase;letter-spacing:1px;font-weight:600}
-input{width:100%;padding:13px 16px;margin-bottom:20px;background:#0a0a0f;
-border:1px solid #1e293b;color:#fff;border-radius:10px;font-size:14px}
-input:focus{outline:none;border-color:#f59e0b;box-shadow:0 0 0 3px rgba(245,158,11,.15)}
-button{width:100%;padding:14px;background:linear-gradient(135deg,#f59e0b,#ef4444);
-color:#000;border:0;border-radius:10px;cursor:pointer;font-weight:700;font-size:14px;
-letter-spacing:1px;text-transform:uppercase}
-button:hover{transform:translateY(-2px);box-shadow:0 8px 25px rgba(245,158,11,.4)}
-.err{background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.4);
-color:#fca5a5;padding:12px;border-radius:8px;font-size:13px;margin-bottom:20px;text-align:center}
-.foot{text-align:center;margin-top:28px;font-size:12px;color:#475569}
-.foot a{color:#f59e0b;text-decoration:none;font-weight:600}
+body{font-family:'Plus Jakarta Sans',sans-serif;background:#f8fafc;color:#0f172a;
+display:grid;place-items:center;min-height:100vh;padding:20px;
+background-image:radial-gradient(#cbd5e1 1px,transparent 1px);background-size:24px 24px}
+.card{background:#ffffff;border:1px solid #e2e8f0;border-radius:18px;padding:40px 34px;
+width:100%;max-width:400px;box-shadow:0 20px 45px -15px rgba(15,23,42,.1)}
+.badge-top{display:inline-block;background:#eef2ff;color:#4f46e5;font-size:11px;
+font-weight:700;padding:5px 12px;border-radius:999px;letter-spacing:.5px;margin-bottom:12px}
+.logo{font-size:26px;font-weight:800;color:#0f172a;letter-spacing:-0.5px;margin-bottom:4px}
+.sub{color:#64748b;font-size:13px;margin-bottom:28px}
+label{display:block;font-size:12px;color:#334155;margin-bottom:6px;font-weight:700}
+input{width:100%;padding:12px 14px;margin-bottom:18px;background:#f8fafc;
+border:1px solid #cbd5e1;color:#0f172a;border-radius:10px;font-size:14px;transition:all .15s}
+input:focus{outline:none;background:#fff;border-color:#4f46e5;box-shadow:0 0 0 3px rgba(79,70,229,.15)}
+button{width:100%;padding:13px;background:#4f46e5;color:#ffffff;border:0;border-radius:10px;
+cursor:pointer;font-weight:700;font-size:14px;box-shadow:0 6px 16px rgba(79,70,229,.28);transition:all .15s}
+button:hover{background:#4338ca;transform:translateY(-1px)}
+.err{background:#fef2f2;border:1px solid #fecaca;color:#dc2626;padding:11px 14px;
+border-radius:10px;font-size:13px;font-weight:600;margin-bottom:18px;text-align:center}
+.foot{text-align:center;margin-top:24px;padding-top:16px;border-top:1px solid #f1f5f9;font-size:12px;color:#64748b}
+.foot a{color:#4f46e5;text-decoration:none;font-weight:700}
 </style></head><body><div class="card">
-<div class="logo">👑 RDX KING</div><div class="sub">Control Panel</div>{{ERR}}
+<div class="badge-top">🔐 SECURE GATEWAY</div>
+<div class="logo">👑 RDX KING</div><div class="sub">Sign in to manage API keys & routing</div>{{ERR}}
 <form method="POST">
-<label>Username</label><input name="username" placeholder="admin" required>
+<label>Admin Username</label><input name="username" placeholder="Enter username" required>
 <label>Password</label><input name="password" type="password" placeholder="••••••••" required>
-<button type="submit">🔐 Access Panel</button></form>
-<div class="foot">Telegram: <a href="https://t.me/itzrdxking">@itzrdxking</a> · Join: <b>RDXBIO2</b></div>
+<button type="submit">Sign In to Console →</button></form>
+<div class="foot">Support: <a href="https://t.me/itzrdxking">@itzrdxking</a> · Channel: <b>RDXBIO2</b></div>
 </div></body></html>
 """
 
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
     if request.method == "POST":
-        if (request.form.get("username") == os.environ.get("ADMIN_USERNAME") and
-            request.form.get("password") == os.environ.get("ADMIN_PASSWORD")):
+        env_user = os.environ.get("ADMIN_USERNAME", "")
+        env_pass = os.environ.get("ADMIN_PASSWORD", "")
+        form_user = request.form.get("username", "")
+        form_pass = request.form.get("password", "")
+        if env_user and env_pass and form_user == env_user and form_pass == env_pass:
             session["admin"] = True
             audit("admin.login", request.remote_addr or "")
             return redirect(url_for("admin_dashboard"))
-        return render_template_string(LOGIN_HTML,
-            ERR='<div class="err">❌ Invalid credentials</div>')
+        return render_template_string(
+            LOGIN_HTML,
+            ERR='<div class="err">❌ Invalid username or password</div>',
+        )
     return render_template_string(LOGIN_HTML, ERR="")
 
 @app.route("/admin/logout")
@@ -536,179 +719,131 @@ def admin_logout():
     return redirect(url_for("admin_login"))
 
 # =====================================================================
-#  STATUS PAGE HTML (placed before dashboard for readability)
+#  STATUS PAGE HTML
 # =====================================================================
 STATUS_HTML = r"""
-<!DOCTYPE html><html><head><title>__BRAND__ — Status</title>
+<!DOCTYPE html><html><head><title>__BRAND__ — System Status</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700;900&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0a0a0f;--panel:#0f0f19;--border:#1e293b;--text:#e2e8f0;--muted:#94a3b8;
---dim:#64748b;--accent:#f59e0b;--accent2:#ef4444;--accent3:#8b5cf6;
---ok:#10b981;--warn:#f59e0b;--err:#ef4444}
-[data-theme="light"]{--bg:#f1f5f9;--panel:#fff;--border:#e2e8f0;--text:#0f172a;
---muted:#475569;--dim:#94a3b8}
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);
-min-height:100vh;transition:background .3s,color .3s}
-body::before{content:'';position:fixed;inset:0;
-background:radial-gradient(circle at 10% 0%,rgba(245,158,11,.08),transparent 40%),
-radial-gradient(circle at 90% 100%,rgba(139,92,246,.08),transparent 40%);
-pointer-events:none;z-index:0}
-header{background:var(--panel);border-bottom:1px solid var(--border);
-padding:16px 28px;display:flex;justify-content:space-between;align-items:center;
-position:sticky;top:0;z-index:100}
-.brand{font-family:'Orbitron',sans-serif;font-size:20px;font-weight:900;
-background:linear-gradient(135deg,var(--accent),var(--accent2),var(--accent3));
--webkit-background-clip:text;-webkit-text-fill-color:transparent;letter-spacing:2px}
-.top-links{display:flex;gap:14px;align-items:center;font-size:13px}
-.top-links a{color:var(--muted);text-decoration:none}
-.top-links a:hover{color:var(--accent)}
-.icon-btn{background:var(--border);border:0;color:var(--text);padding:8px 12px;
-border-radius:8px;cursor:pointer;font-size:14px}
-.wrap{max-width:1100px;margin:0 auto;padding:28px;position:relative;z-index:1}
-.hero{text-align:center;padding:30px 0 20px}
-.hero h1{font-family:'Orbitron',sans-serif;font-size:38px;font-weight:900;
-background:linear-gradient(135deg,var(--accent),var(--accent2),var(--accent3));
--webkit-background-clip:text;-webkit-text-fill-color:transparent;letter-spacing:3px}
-.hero .sub{color:var(--muted);font-size:14px;margin-top:8px}
-.status-badge{display:inline-flex;align-items:center;gap:10px;
-padding:14px 28px;border-radius:50px;font-weight:700;font-size:16px;
-margin-top:20px;letter-spacing:.5px;
-background:linear-gradient(135deg,rgba(16,185,129,.15),rgba(16,185,129,.05));
-border:1px solid rgba(16,185,129,.4);color:#6ee7b7}
-.status-badge.down{background:linear-gradient(135deg,rgba(239,68,68,.15),rgba(239,68,68,.05));
-border-color:rgba(239,68,68,.4);color:#fca5a5}
-.pulse{width:14px;height:14px;border-radius:50%;background:var(--ok);
-box-shadow:0 0 0 0 rgba(16,185,129,.7);animation:pulse 2s infinite}
-@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(16,185,129,.7)}
-70%{box-shadow:0 0 0 14px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
-.status-badge.down .pulse{background:var(--err);animation:pulseErr 2s infinite}
-@keyframes pulseErr{0%{box-shadow:0 0 0 0 rgba(239,68,68,.7)}
-70%{box-shadow:0 0 0 14px rgba(239,68,68,0)}100%{box-shadow:0 0 0 0 rgba(239,68,68,0)}}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));
-gap:16px;margin-top:28px}
-.card{background:var(--panel);border:1px solid var(--border);border-radius:14px;
-padding:22px;transition:transform .2s}
-.card:hover{transform:translateY(-3px);border-color:rgba(245,158,11,.3)}
-.card .lbl{font-size:11px;color:var(--muted);text-transform:uppercase;
-letter-spacing:1.5px;font-weight:700;margin-bottom:10px}
-.card .val{font-family:'Orbitron',sans-serif;font-size:30px;font-weight:700;
-background:linear-gradient(135deg,var(--accent),var(--accent2));
--webkit-background-clip:text;-webkit-text-fill-color:transparent;line-height:1}
-.card .unit{font-size:14px;color:var(--dim);margin-left:4px}
-.card .sub{font-size:12px;color:var(--dim);margin-top:8px}
-.section-title{font-size:16px;color:var(--text);margin:32px 0 14px;
-display:flex;align-items:center;gap:10px;font-weight:600}
-.chart-wrap{background:var(--panel);border:1px solid var(--border);
-border-radius:14px;padding:22px}
-.chart{display:flex;align-items:flex-end;height:140px;gap:4px}
-.bar{flex:1;background:linear-gradient(180deg,var(--accent),var(--accent2));
-border-radius:3px 3px 0 0;min-height:4px;transition:all .3s;position:relative;cursor:pointer}
-.bar:hover{filter:brightness(1.3)}
-.bar:hover::after{content:attr(data-v);position:absolute;top:-28px;left:50%;
-transform:translateX(-50%);background:var(--panel);padding:4px 10px;
-border-radius:6px;font-size:11px;border:1px solid var(--accent);white-space:nowrap;z-index:10}
-.chart-labels{display:flex;gap:4px;margin-top:8px}
-.chart-lbl{flex:1;text-align:center;font-size:9px;color:var(--dim)}
-.uptime-row{display:flex;justify-content:space-between;align-items:center;
-padding:14px 0;border-bottom:1px solid var(--border)}
+body{font-family:'Plus Jakarta Sans',sans-serif;background:#f8fafc;color:#0f172a;min-height:100vh}
+header{background:#ffffff;border-bottom:1px solid #e2e8f0;padding:15px 28px;
+display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:100}
+.brand{font-size:19px;font-weight:800;color:#0f172a;display:flex;align-items:center;gap:8px}
+.brand span{background:#eef2ff;color:#4f46e5;font-size:11px;padding:3px 8px;border-radius:6px}
+.top-links{display:flex;gap:10px;align-items:center;font-size:13px}
+.top-links a{color:#475569;text-decoration:none;font-weight:600;padding:7px 12px;border-radius:8px}
+.top-links a:hover{background:#f1f5f9;color:#4f46e5}
+.wrap{max-width:1080px;margin:0 auto;padding:28px 20px}
+.hero{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:32px 24px;
+text-align:center;box-shadow:0 4px 20px rgba(15,23,42,.03)}
+.hero h1{font-size:28px;font-weight:800;color:#0f172a;letter-spacing:-0.5px}
+.hero .sub{color:#64748b;font-size:14px;margin-top:6px}
+.status-badge{display:inline-flex;align-items:center;gap:10px;padding:12px 24px;
+border-radius:999px;font-weight:700;font-size:14px;margin-top:18px;
+background:#ecfdf5;border:1px solid #a7f3d0;color:#047857}
+.status-badge.down{background:#fef2f2;border-color:#fecaca;color:#dc2626}
+.pulse{width:11px;height:11px;border-radius:50%;background:#10b981;
+box-shadow:0 0 0 0 rgba(16,185,129,.6);animation:pulse 2s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(16,185,129,.6)}
+70%{box-shadow:0 0 0 10px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
+.status-badge.down .pulse{background:#ef4444;animation:none}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin-top:22px}
+.card{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:20px;
+box-shadow:0 2px 10px rgba(15,23,42,.02)}
+.card .lbl{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.8px;font-weight:700;margin-bottom:8px}
+.card .val{font-size:28px;font-weight:800;color:#0f172a;line-height:1.1}
+.card .unit{font-size:13px;color:#64748b;font-weight:600;margin-left:3px}
+.card .sub{font-size:12px;color:#64748b;margin-top:8px}
+.section-title{font-size:15px;color:#0f172a;margin:28px 0 12px;font-weight:700}
+.chart-wrap{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:20px}
+.chart{display:flex;align-items:flex-end;height:140px;gap:5px}
+.bar{flex:1;background:#4f46e5;border-radius:4px 4px 0 0;min-height:4px;transition:all .2s;position:relative;cursor:pointer}
+.bar:hover{background:#4338ca}
+.bar:hover::after{content:attr(data-v);position:absolute;top:-30px;left:50%;transform:translateX(-50%);
+background:#0f172a;color:#fff;padding:4px 8px;border-radius:6px;font-size:11px;white-space:nowrap;z-index:10}
+.chart-labels{display:flex;gap:5px;margin-top:8px}
+.chart-lbl{flex:1;text-align:center;font-size:10px;color:#64748b;font-family:'JetBrains Mono',monospace}
+.uptime-row{display:flex;justify-content:space-between;align-items:center;padding:13px 0;border-bottom:1px solid #f1f5f9}
 .uptime-row:last-child{border:0}
-.uptime-lbl{font-weight:600;font-size:14px;color:var(--text)}
-.uptime-bar{flex:1;height:8px;background:var(--border);border-radius:10px;
-overflow:hidden;margin:0 20px}
-.uptime-fill{height:100%;border-radius:10px;transition:width .6s}
-.uptime-pct{font-family:'JetBrains Mono',monospace;font-weight:700;
-font-size:16px;min-width:70px;text-align:right}
-.foot{text-align:center;padding:40px 0 20px;color:var(--dim);font-size:13px}
-.foot a{color:var(--accent);text-decoration:none;font-weight:600}
-.refresh-hint{text-align:center;color:var(--dim);font-size:11px;margin-top:12px;
-font-family:'JetBrains Mono',monospace}
-@keyframes fadeIn{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
-.fade{animation:fadeIn .5s}
+.uptime-lbl{font-weight:700;font-size:13px;color:#334155}
+.uptime-bar{flex:1;height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin:0 18px}
+.uptime-fill{height:100%;border-radius:999px;transition:width .5s}
+.uptime-pct{font-family:'JetBrains Mono',monospace;font-weight:700;font-size:14px;min-width:65px;text-align:right}
+.foot{text-align:center;padding:32px 0 16px;color:#64748b;font-size:13px}
+.foot a{color:#4f46e5;text-decoration:none;font-weight:700}
+.refresh-hint{text-align:center;color:#64748b;font-size:12px;margin-top:14px;font-family:'JetBrains Mono',monospace}
 </style></head><body>
 <header>
-  <div class="brand">👑 __BRAND__</div>
+  <div class="brand">👑 __BRAND__ <span>STATUS</span></div>
   <div class="top-links">
-    <a href="/">🏠 Home</a>
-    <a href="/docs">📚 Docs</a>
-    <a href="https://t.me/__TG__" target="_blank">📱 Telegram</a>
-    <button class="icon-btn" onclick="toggleTheme()" id="theme-btn">🌙</button>
+    <a href="/">Home</a>
+    <a href="/docs">Docs</a>
+    <a href="https://t.me/__TG__" target="_blank">Telegram</a>
   </div>
 </header>
 <div class="wrap">
-  <div class="hero fade">
-    <h1>__BRAND__ STATUS</h1>
-    <div class="sub">Real-time availability · Vehicle Info API</div>
+  <div class="hero">
+    <h1>__BRAND__ System Status</h1>
+    <div class="sub">Live API Gateway Telemetry & Uptime Monitor</div>
     <div class="status-badge" id="status-badge">
       <span class="pulse"></span>
-      <span id="status-text">Checking...</span>
+      <span id="status-text">Checking system health...</span>
     </div>
   </div>
-  <div class="grid fade" id="live-grid"></div>
-  <div class="section-title">📈 Last 24 Hours</div>
-  <div class="chart-wrap fade">
+  <div class="grid" id="live-grid"></div>
+  <div class="section-title">📈 Hourly Request Volume (Last 24 Hours)</div>
+  <div class="chart-wrap">
     <div class="chart" id="hourly-chart"></div>
     <div class="chart-labels" id="hourly-labels"></div>
   </div>
-  <div class="section-title">⏱️ Uptime</div>
-  <div class="card fade">
-    <div id="uptime-rows"></div>
-  </div>
-  <div class="refresh-hint">Auto-refresh every 30s · <span id="last-update">—</span></div>
+  <div class="section-title">⏱️ Historical Uptime</div>
+  <div class="card"><div id="uptime-rows"></div></div>
+  <div class="refresh-hint">Auto-refreshes every 30s · <span id="last-update">—</span></div>
   <div class="foot">👑 __BRAND__ · <a href="https://t.me/__TG__">@__TGCLEAN__</a> · Join <b>__JOIN__</b></div>
 </div>
 <script>
-function toggleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme');
-  const next = cur === 'light' ? 'dark' : 'light';
-  document.documentElement.setAttribute('data-theme', next);
-  localStorage.setItem('theme', next);
-  document.getElementById('theme-btn').textContent = next === 'light' ? '☀️' : '🌙';
-}
-(function(){const t=localStorage.getItem('theme')||'dark';
-document.documentElement.setAttribute('data-theme',t);
-document.getElementById('theme-btn').textContent=t==='light'?'☀️':'🌙';})();
-
 async function refresh() {
   try {
     const res = await fetch('/status.json');
     const d = await res.json();
     const badge = document.getElementById('status-badge');
     const txt = document.getElementById('status-text');
-    if (d.api_health.ok) {
+    if (d.api_health && d.api_health.ok) {
       badge.className = 'status-badge';
       txt.textContent = `All Systems Operational · ${d.api_health.latency_ms}ms`;
     } else {
       badge.className = 'status-badge down';
-      txt.textContent = 'Service Disrupted';
+      txt.textContent = 'Upstream Service Degraded';
     }
     document.getElementById('live-grid').innerHTML = `
-      <div class="card"><div class="lbl">⚡ Live Requests</div>
-        <div class="val">${d.live['1min']}<span class="unit">/min</span></div>
-        <div class="sub">5min: ${d.live['5min']} · Today: ${d.live.today.toLocaleString()}</div></div>
-      <div class="card"><div class="lbl">🎯 Response Time</div>
+      <div class="card"><div class="lbl">⚡ Live Throughput</div>
+        <div class="val">${d.live['1min']}<span class="unit">req/m</span></div>
+        <div class="sub">5m: ${d.live['5min']} · Today: ${Number(d.live.today || 0).toLocaleString()}</div></div>
+      <div class="card"><div class="lbl">🎯 Median Latency</div>
         <div class="val">${d.latency.p50}<span class="unit">ms</span></div>
         <div class="sub">p95: ${d.latency.p95}ms · p99: ${d.latency.p99}ms</div></div>
-      <div class="card"><div class="lbl">🔑 Active Keys</div>
+      <div class="card"><div class="lbl">🔑 Active API Keys</div>
         <div class="val">${d.active_keys}</div>
-        <div class="sub">Total keys: ${d.total_keys}</div></div>
-      <div class="card"><div class="lbl">💚 Uptime 30d</div>
+        <div class="sub">Total provisioned: ${d.total_keys}</div></div>
+      <div class="card"><div class="lbl">💚 30-Day Uptime</div>
         <div class="val">${d.uptime['30d']}<span class="unit">%</span></div>
         <div class="sub">24h: ${d.uptime['24h']}% · 7d: ${d.uptime['7d']}%</div></div>
     `;
     const chart = document.getElementById('hourly-chart');
     const labels = document.getElementById('hourly-labels');
-    const max = Math.max(1, ...d.hourly.map(x => x.count));
-    chart.innerHTML = d.hourly.map(x => 
-      `<div class="bar" data-v="${x.count} req" style="height:${Math.max(4,(x.count/max)*100)}%"></div>`
+    const hourly = d.hourly || [];
+    const max = Math.max(1, ...hourly.map(x => Number(x.count || 0)));
+    chart.innerHTML = hourly.map(x =>
+      `<div class="bar" data-v="${x.count} req" style="height:${Math.max(4,(Number(x.count || 0)/max)*100)}%"></div>`
     ).join('');
-    labels.innerHTML = d.hourly.map((x, i) => 
-      `<div class="chart-lbl">${i % 4 === 0 ? x.hour.slice(11) : ''}</div>`
+    labels.innerHTML = hourly.map((x, i) =>
+      `<div class="chart-lbl">${i % 4 === 0 ? String(x.hour || '').slice(11)+'h' : ''}</div>`
     ).join('');
     document.getElementById('uptime-rows').innerHTML = ['24h','7d','30d'].map(k => {
-      const pct = d.uptime[k];
-      const color = pct >= 99 ? 'var(--ok)' : pct >= 95 ? 'var(--warn)' : 'var(--err)';
+      const pct = Number(d.uptime[k] || 0);
+      const color = pct >= 99 ? '#10b981' : pct >= 95 ? '#f59e0b' : '#ef4444';
       return `<div class="uptime-row">
         <div class="uptime-lbl">Last ${k}</div>
         <div class="uptime-bar"><div class="uptime-fill" style="width:${pct}%;background:${color}"></div></div>
@@ -727,282 +862,325 @@ setInterval(refresh, 30000);
 """
 
 # =====================================================================
-#  DASHBOARD HTML (admin panel)
+#  DASHBOARD HTML
 # =====================================================================
 DASHBOARD_HTML = r"""
-<!DOCTYPE html><html><head><title>RDX KING — Control Panel</title>
-<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@700;900&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<!DOCTYPE html><html><head><title>RDX KING — API Control Panel</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
 <style>
-:root{--bg:#0a0a0f;--panel:#0f0f19;--border:#1e293b;--text:#e2e8f0;--muted:#94a3b8;
---dim:#64748b;--accent:#f59e0b;--accent2:#ef4444;--accent3:#8b5cf6;--ok:#10b981}
-[data-theme="light"]{--bg:#f1f5f9;--panel:#ffffff;--border:#e2e8f0;--text:#0f172a;
---muted:#475569;--dim:#94a3b8}
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:'Inter',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;transition:background .3s,color .3s}
-body::before{content:'';position:fixed;inset:0;
-background:radial-gradient(circle at 10% 0%,rgba(245,158,11,.08),transparent 40%),
-radial-gradient(circle at 90% 100%,rgba(139,92,246,.08),transparent 40%);pointer-events:none;z-index:0}
-header{background:var(--panel);border-bottom:1px solid var(--border);padding:16px 28px;
-display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:100}
-.brand{font-family:'Orbitron',sans-serif;font-size:20px;font-weight:900;
-background:linear-gradient(135deg,var(--accent),var(--accent2),var(--accent3));
--webkit-background-clip:text;-webkit-text-fill-color:transparent;letter-spacing:2px}
-.top-links{display:flex;gap:14px;align-items:center;font-size:13px}
-.top-links a{color:var(--muted);text-decoration:none}
-.top-links a:hover{color:var(--accent)}
-.icon-btn{background:var(--border);border:0;color:var(--text);padding:8px 12px;
-border-radius:8px;cursor:pointer;font-size:14px}
-.icon-btn:hover{background:var(--dim);color:#fff}
-.logout-btn{background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.4);
-color:#fca5a5;padding:8px 14px;border-radius:8px;text-decoration:none;font-weight:600;font-size:12px}
-.wrap{max-width:1400px;margin:0 auto;padding:24px 28px;position:relative;z-index:1}
-.tabs{display:flex;gap:6px;margin-bottom:22px;flex-wrap:wrap}
-.tab{padding:10px 18px;background:var(--panel);border:1px solid var(--border);
-color:var(--muted);border-radius:10px;cursor:pointer;font-weight:600;font-size:13px}
-.tab:hover{color:var(--accent);border-color:rgba(245,158,11,.4)}
-.tab.active{background:linear-gradient(135deg,rgba(245,158,11,.15),rgba(239,68,68,.1));
-border-color:var(--accent);color:var(--accent)}
-.panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;
-padding:26px;margin-bottom:18px;display:none}
-.panel.active{display:block;animation:fadeIn .3s}
-@keyframes fadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-.panel h2{font-size:18px;margin-bottom:4px;
-background:linear-gradient(90deg,var(--accent),var(--accent2));
--webkit-background-clip:text;-webkit-text-fill-color:transparent;
-display:flex;align-items:center;gap:8px}
-.panel .desc{color:var(--dim);font-size:12px;margin-bottom:20px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
-.field{display:flex;flex-direction:column;gap:5px}
-.field label{font-size:11px;color:var(--muted);text-transform:uppercase;
-letter-spacing:1px;font-weight:700}
-.field input,.field select,.field textarea{padding:10px 13px;background:var(--bg);
-border:1px solid var(--border);color:var(--text);border-radius:8px;font-size:13px;
-font-family:'JetBrains Mono',monospace}
-.field input:focus,.field select:focus{outline:none;border-color:var(--accent);
-box-shadow:0 0 0 3px rgba(245,158,11,.15)}
-.btn{padding:10px 18px;border:0;border-radius:8px;font-weight:700;font-size:13px;
-cursor:pointer;font-family:'Inter',sans-serif;transition:all .2s;text-decoration:none;
-display:inline-block}
-.btn-primary{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#000}
-.btn-primary:hover{transform:translateY(-2px);box-shadow:0 8px 25px rgba(245,158,11,.4)}
-.btn-ghost{background:rgba(245,158,11,.1);border:1px solid rgba(245,158,11,.3);color:var(--accent)}
-.btn-ghost:hover{background:rgba(245,158,11,.2)}
-.btn-danger{background:rgba(239,68,68,.15);border:1px solid rgba(239,68,68,.4);color:#fca5a5}
-.btn-danger:hover{background:rgba(239,68,68,.3)}
-.btn-sm{padding:5px 10px;font-size:11px}
-table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}
-th{text-align:left;padding:11px 8px;color:var(--dim);font-size:11px;
-text-transform:uppercase;letter-spacing:1px;font-weight:700;
-border-bottom:1px solid var(--border);cursor:pointer;user-select:none}
-th:hover{color:var(--accent)}
-td{padding:12px 8px;border-bottom:1px solid rgba(30,41,59,.5)}
-tr:hover td{background:rgba(245,158,11,.03)}
-.k-id{font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--dim)}
-.k-label{font-weight:600}
-.badge{padding:3px 9px;border-radius:20px;font-size:10px;font-weight:700;
-text-transform:uppercase;display:inline-block}
-.b-on{background:rgba(16,185,129,.15);color:#6ee7b7;border:1px solid rgba(16,185,129,.3)}
-.b-off{background:rgba(239,68,68,.15);color:#fca5a5;border:1px solid rgba(239,68,68,.3)}
-.b-plan{background:rgba(139,92,246,.15);color:#c4b5fd;border:1px solid rgba(139,92,246,.3)}
-.b-exp{background:rgba(239,68,68,.15);color:#fca5a5;border:1px solid rgba(239,68,68,.3)}
-.usage-bar{width:80px;height:5px;background:var(--border);border-radius:10px;
+body{font-family:'Plus Jakarta Sans',sans-serif;background:#f8fafc;color:#0f172a;min-height:100vh}
+
+header{background:#ffffff;border-bottom:1px solid #e2e8f0;padding:14px 24px;
+display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:100;
+box-shadow:0 1px 3px rgba(15,23,42,.03)}
+.brand{font-size:19px;font-weight:800;color:#0f172a;display:flex;align-items:center;gap:8px;letter-spacing:-0.4px}
+.brand-tag{background:#eef2ff;color:#4f46e5;border:1px solid #c7d2fe;font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px}
+.top-links{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.nav-pill{color:#475569;text-decoration:none;font-size:13px;font-weight:600;padding:7px 12px;
+border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;transition:all .15s}
+.nav-pill:hover{background:#eef2ff;color:#4f46e5;border-color:#c7d2fe}
+.logout-btn{background:#ef4444;color:#ffffff;padding:7px 14px;border-radius:8px;
+text-decoration:none;font-weight:700;font-size:12px;box-shadow:0 2px 6px rgba(239,68,68,.25);transition:all .15s}
+.logout-btn:hover{background:#dc2626}
+
+.wrap{max-width:1360px;margin:0 auto;padding:22px 20px}
+.tabs{display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap;background:#ffffff;
+padding:8px;border-radius:14px;border:1px solid #e2e8f0;box-shadow:0 2px 8px rgba(15,23,42,.02)}
+.tab{padding:9px 16px;background:transparent;border:0;color:#64748b;border-radius:9px;
+cursor:pointer;font-weight:700;font-size:13px;font-family:'Plus Jakarta Sans',sans-serif;transition:all .15s}
+.tab:hover{color:#0f172a;background:#f1f5f9}
+.tab.active{background:#4f46e5;color:#ffffff;box-shadow:0 4px 12px rgba(79,70,229,.25)}
+
+.panel{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;
+margin-bottom:18px;display:none;box-shadow:0 4px 20px -5px rgba(15,23,42,.04)}
+.panel.active{display:block;animation:fadeIn .2s ease}
+@keyframes fadeIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+.panel-head{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px;
+padding-bottom:14px;border-bottom:1px solid #f1f5f9;flex-wrap:wrap;gap:10px}
+.panel h2{font-size:18px;font-weight:800;color:#0f172a;display:flex;align-items:center;gap:8px}
+.panel .desc{color:#64748b;font-size:13px;margin-top:3px}
+
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.field{display:flex;flex-direction:column;gap:6px}
+.field label{font-size:11px;color:#475569;text-transform:uppercase;letter-spacing:.6px;font-weight:700}
+.field input,.field select,.field textarea{padding:10px 13px;background:#f8fafc;
+border:1px solid #cbd5e1;color:#0f172a;border-radius:9px;font-size:13px;
+font-family:'JetBrains Mono',monospace;transition:all .15s}
+.field input:focus,.field select:focus{outline:none;background:#ffffff;border-color:#4f46e5;
+box-shadow:0 0 0 3px rgba(79,70,229,.12)}
+
+.btn{padding:10px 16px;border:0;border-radius:9px;font-weight:700;font-size:13px;
+cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif;transition:all .15s;
+text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.btn:hover{transform:translateY(-1px)}
+.btn:active{transform:translateY(0)}
+.btn-primary{background:#4f46e5;color:#ffffff;box-shadow:0 4px 12px rgba(79,70,229,.25)}
+.btn-primary:hover{background:#4338ca}
+.btn-success{background:#10b981;color:#ffffff;box-shadow:0 4px 12px rgba(16,185,129,.25)}
+.btn-success:hover{background:#059669}
+.btn-info{background:#0284c7;color:#ffffff;box-shadow:0 4px 12px rgba(2,132,199,.22)}
+.btn-info:hover{background:#0369a1}
+.btn-warning{background:#f59e0b;color:#ffffff;box-shadow:0 4px 12px rgba(245,158,11,.25)}
+.btn-warning:hover{background:#d97706}
+.btn-danger{background:#ef4444;color:#ffffff;box-shadow:0 4px 12px rgba(239,68,68,.22)}
+.btn-danger:hover{background:#dc2626}
+.btn-secondary{background:#f1f5f9;color:#334155;border:1px solid #cbd5e1}
+.btn-secondary:hover{background:#e2e8f0;color:#0f172a}
+.btn-sm{padding:6px 10px;font-size:11px;border-radius:7px}
+
+.table-wrap{overflow-x:auto;border:1px solid #e2e8f0;border-radius:12px;margin-top:12px}
+table{width:100%;border-collapse:collapse;font-size:13px;background:#ffffff}
+th{text-align:left;padding:12px 12px;background:#f8fafc;color:#475569;font-size:11px;
+text-transform:uppercase;letter-spacing:.6px;font-weight:700;
+border-bottom:1px solid #e2e8f0;cursor:pointer;user-select:none;white-space:nowrap}
+th:hover{color:#4f46e5;background:#f1f5f9}
+td{padding:12px 12px;border-bottom:1px solid #f1f5f9;vertical-align:middle}
+tr:last-child td{border-bottom:0}
+tr:hover td{background:#f8fafc}
+.k-id{font-family:'JetBrains Mono',monospace;font-size:11px;color:#64748b}
+.k-label{font-weight:700;color:#0f172a}
+
+.badge{padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;
+text-transform:uppercase;display:inline-block;letter-spacing:.3px}
+.b-on{background:#dcfce7;color:#15803d;border:1px solid #bbf7d0}
+.b-off{background:#fee2e2;color:#b91c1c;border:1px solid #fecaca}
+.b-plan{background:#eef2ff;color:#4338ca;border:1px solid #c7d2fe}
+.b-exp{background:#fef3c7;color:#b45309;border:1px solid #fde68a}
+
+.usage-bar{width:84px;height:6px;background:#e2e8f0;border-radius:999px;
 overflow:hidden;display:inline-block;vertical-align:middle;margin-right:6px}
-.usage-fill{height:100%;border-radius:10px}
-.usage-ok{background:linear-gradient(90deg,#10b981,#34d399)}
-.usage-warn{background:linear-gradient(90deg,#f59e0b,#fbbf24)}
-.usage-full{background:linear-gradient(90deg,#ef4444,#f87171)}
-.newkey{background:linear-gradient(135deg,rgba(16,185,129,.1),rgba(16,185,129,.05));
-border:1px solid rgba(16,185,129,.4);border-radius:12px;padding:18px;
-margin-top:14px;font-family:'JetBrains Mono',monospace;font-size:13px;
-word-break:break-all;color:#6ee7b7;position:relative}
-.newkey .close-x{position:absolute;top:8px;right:12px;cursor:pointer;font-size:18px}
-.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:14px;margin-bottom:20px}
-.stat{background:linear-gradient(135deg,rgba(245,158,11,.08),rgba(239,68,68,.03));
-border:1px solid rgba(245,158,11,.2);border-radius:12px;padding:16px}
-.stat .lbl{font-size:11px;color:var(--muted);text-transform:uppercase;
-letter-spacing:1px;font-weight:700;margin-bottom:4px}
-.stat .val{font-family:'Orbitron',sans-serif;font-size:24px;font-weight:700;
-background:linear-gradient(135deg,var(--accent),var(--accent2));
--webkit-background-clip:text;-webkit-text-fill-color:transparent}
-.toast{position:fixed;bottom:22px;right:22px;background:rgba(16,185,129,.95);
-color:#fff;padding:13px 20px;border-radius:10px;font-weight:600;font-size:13px;
-box-shadow:0 8px 30px rgba(0,0,0,.5);transform:translateX(400px);
-transition:transform .3s;z-index:9999}
-.toast.show{transform:translateX(0)}
-.toast.err{background:rgba(239,68,68,.95)}
-.tele{text-align:center;padding:18px 0 8px;color:var(--dim);font-size:12px}
-.tele a{color:var(--accent);text-decoration:none;font-weight:600}
-.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:14px}
-.search-bar{display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap}
-.search-bar input{flex:1;min-width:200px;padding:10px 14px;background:var(--bg);
-border:1px solid var(--border);color:var(--text);border-radius:8px;font-size:13px}
-.search-bar input:focus{outline:none;border-color:var(--accent)}
-.checkbox-col{width:24px}
-.audit-row{padding:10px;border-bottom:1px solid var(--border);font-size:12px;
-display:flex;gap:12px;align-items:flex-start}
-.audit-row .ts{color:var(--dim);font-family:'JetBrains Mono',monospace;min-width:140px}
-.audit-row .act{color:var(--accent);font-weight:600;min-width:110px}
-.chart{display:flex;align-items:flex-end;height:150px;gap:8px;padding:16px;
-background:var(--bg);border-radius:10px;margin-top:14px}
-.bar{flex:1;background:linear-gradient(180deg,var(--accent),var(--accent2));
-border-radius:6px 6px 0 0;min-height:4px;position:relative}
-.bar:hover::after{content:attr(data-v);position:absolute;top:-22px;left:50%;
-transform:translateX(-50%);background:var(--panel);padding:3px 8px;border-radius:4px;
-font-size:11px;border:1px solid var(--accent)}
-.bar-lbl{text-align:center;font-size:10px;color:var(--dim);margin-top:6px}
+.usage-fill{height:100%;border-radius:999px}
+.usage-ok{background:#10b981}
+.usage-warn{background:#f59e0b}
+.usage-full{background:#ef4444}
+
+.newkey{background:#ecfdf5;border:1px solid #6ee7b7;border-radius:12px;padding:16px 18px;
+margin-top:16px;font-family:'JetBrains Mono',monospace;font-size:13px;
+word-break:break-all;color:#065f46;position:relative;box-shadow:0 4px 14px rgba(16,185,129,.1)}
+.newkey .close-x{position:absolute;top:10px;right:14px;cursor:pointer;font-size:16px;color:#047857;font-weight:700}
+
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:20px}
+.stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:18px}
+.stat .lbl{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.7px;font-weight:700;margin-bottom:6px}
+.stat .val{font-size:28px;font-weight:800;color:#4f46e5}
+
+.toast{position:fixed;bottom:22px;right:22px;background:#0f172a;color:#ffffff;
+padding:12px 20px;border-radius:10px;font-weight:700;font-size:13px;
+box-shadow:0 10px 25px rgba(15,23,42,.25);transform:translateY(120px);
+transition:transform .25s ease;z-index:9999}
+.toast.show{transform:translateY(0)}
+.toast.ok{background:#10b981}
+.toast.err{background:#ef4444}
+
+.tele{text-align:center;padding:20px 0 8px;color:#64748b;font-size:13px}
+.tele a{color:#4f46e5;text-decoration:none;font-weight:700}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:16px}
+.search-bar{display:flex;gap:10px;margin-top:18px;flex-wrap:wrap}
+.search-bar input{flex:1;min-width:200px;padding:10px 14px;background:#f8fafc;
+border:1px solid #cbd5e1;color:#0f172a;border-radius:9px;font-size:13px}
+.search-bar input:focus{outline:none;background:#fff;border-color:#4f46e5}
+.checkbox-col{width:32px;text-align:center}
+
+.audit-row{padding:11px 12px;border-bottom:1px solid #f1f5f9;font-size:12px;
+display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.audit-row:hover{background:#f8fafc}
+.audit-row .ts{color:#64748b;font-family:'JetBrains Mono',monospace;min-width:145px}
+.audit-row .act{background:#eef2ff;color:#4f46e5;padding:2px 8px;border-radius:6px;font-weight:700}
+.chart{display:flex;align-items:flex-end;height:160px;gap:10px;padding:18px;
+background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;margin-top:12px}
+.bar{flex:1;background:#4f46e5;border-radius:6px 6px 0 0;min-height:4px;position:relative;transition:all .2s}
+.bar:hover{background:#4338ca}
+.bar:hover::after{content:attr(data-v);position:absolute;top:-28px;left:50%;
+transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-radius:6px;font-size:11px;white-space:nowrap}
+.bar-lbl{text-align:center;font-size:11px;color:#64748b;margin-top:6px;font-family:'JetBrains Mono',monospace}
 </style></head><body>
+
 <header>
-  <div class="brand">👑 RDX KING</div>
+  <div class="brand">👑 RDX KING <span class="brand-tag">CONSOLE</span></div>
   <div class="top-links">
-    <a href="/docs" target="_blank">📚 Docs</a>
-    <a href="/status" target="_blank">📊 Status</a>
-    <a href="https://t.me/itzrdxking" target="_blank">📱 Telegram</a>
-    <button class="icon-btn" onclick="toggleTheme()" id="theme-btn">🌙</button>
+    <a href="/docs" target="_blank" class="nav-pill">📚 Docs</a>
+    <a href="/status" target="_blank" class="nav-pill">📊 Status</a>
+    <a href="https://t.me/itzrdxking" target="_blank" class="nav-pill">📱 Telegram</a>
     <a href="/admin/logout" class="logout-btn">Logout</a>
   </div>
 </header>
+
 <div class="wrap">
   <div class="tabs">
-    <div class="tab active" onclick="switchTab('keys',this)">🔑 Keys</div>
-    <div class="tab" onclick="switchTab('config',this)">⚙️ Config</div>
-    <div class="tab" onclick="switchTab('branding',this)">🎨 Branding</div>
-    <div class="tab" onclick="switchTab('tester',this)">🧪 Tester</div>
-    <div class="tab" onclick="switchTab('stats',this)">📊 Stats</div>
-    <div class="tab" onclick="switchTab('audit',this)">📜 Audit</div>
-    <div class="tab" onclick="switchTab('pages',this)">🌐 Pages</div>
+    <button class="tab active" onclick="switchTab('keys',this)">🔑 API Keys</button>
+    <button class="tab" onclick="switchTab('config',this)">⚙️ Configuration</button>
+    <button class="tab" onclick="switchTab('branding',this)">🎨 Branding</button>
+    <button class="tab" onclick="switchTab('tester',this)">🧪 Live Tester</button>
+    <button class="tab" onclick="switchTab('stats',this)">📊 Analytics</button>
+    <button class="tab" onclick="switchTab('audit',this)">📜 Audit Log</button>
+    <button class="tab" onclick="switchTab('pages',this)">🌐 Public Pages</button>
   </div>
 
   <div class="panel active" id="p-keys">
-    <h2>🔑 API Keys</h2>
-    <div class="desc">Create, upgrade, rotate, disable, export keys.</div>
+    <div class="panel-head">
+      <div>
+        <h2>🔑 API Key Management</h2>
+        <div class="desc">Provision, upgrade, rotate, suspend, and export client access keys.</div>
+      </div>
+    </div>
     <div class="grid">
-      <div class="field"><label>Label</label>
-        <input id="k-label" placeholder="client-name"></div>
-      <div class="field"><label>Plan</label>
+      <div class="field"><label>Client / Label</label>
+        <input id="k-label" placeholder="e.g. client-bot-01"></div>
+      <div class="field"><label>Subscription Plan</label>
         <select id="k-plan" onchange="syncPlanLimit()">
-          <option value="free">Free — 100/day</option>
-          <option value="basic">Basic — 1,000/day</option>
-          <option value="pro">Pro — 10,000/day</option>
-          <option value="unlimited">Unlimited</option>
+          <option value="free">Free — 100 req/day</option>
+          <option value="basic">Basic — 1,000 req/day</option>
+          <option value="pro">Pro — 10,000 req/day</option>
+          <option value="unlimited">Unlimited — 999,999 req/day</option>
         </select></div>
-      <div class="field"><label>Daily Limit</label>
-        <input id="k-limit" type="number" value="100"></div>
-      <div class="field"><label>Expires in days (0 = never)</label>
-        <input id="k-days" type="number" value="30"></div>
-      <div class="field"><label>Notes</label>
-        <input id="k-notes" placeholder="optional"></div>
+      <div class="field"><label>Daily Quota Limit</label>
+        <input id="k-limit" type="number" min="1" value="100"></div>
+      <div class="field"><label>Validity Days (0 = Lifetime)</label>
+        <input id="k-days" type="number" min="0" value="30"></div>
+      <div class="field"><label>Internal Notes</label>
+        <input id="k-notes" placeholder="Telegram ID / Payment ref"></div>
     </div>
     <div class="row">
-      <button class="btn btn-primary" onclick="createKey()">➕ Generate Key</button>
-      <button class="btn btn-ghost" onclick="exportCSV()">📥 Export CSV</button>
-      <button class="btn btn-ghost" onclick="loadKeys()">🔄 Refresh</button>
+      <button class="btn btn-primary" onclick="createKey()">➕ Generate API Key</button>
+      <button class="btn btn-info" onclick="exportCSV()">📥 Export CSV</button>
+      <button class="btn btn-secondary" onclick="loadKeys()">🔄 Refresh List</button>
     </div>
     <div id="newkey-box"></div>
-    <div class="search-bar" style="margin-top:18px">
-      <input id="search" placeholder="🔍 Search by label or id..." oninput="renderKeys()">
+
+    <div class="search-bar">
+      <input id="search" placeholder="🔍 Filter by label or key ID..." oninput="renderKeys()">
       <select id="filter-status" onchange="renderKeys()" style="padding:10px 14px;
-        background:var(--bg);border:1px solid var(--border);color:var(--text);
-        border-radius:8px;font-size:13px">
-        <option value="">All Status</option>
-        <option value="active">Active</option>
-        <option value="disabled">Disabled</option>
-        <option value="expired">Expired</option>
+        background:#f8fafc;border:1px solid #cbd5e1;color:#0f172a;border-radius:9px;font-size:13px;font-weight:600">
+        <option value="">All Statuses</option>
+        <option value="active">Active Only</option>
+        <option value="disabled">Disabled Only</option>
+        <option value="expired">Expired Only</option>
       </select>
       <button class="btn btn-danger btn-sm" onclick="bulkDelete()">🗑 Delete Selected</button>
     </div>
-    <table>
-      <thead><tr>
-        <th class="checkbox-col"><input type="checkbox" id="sel-all" onchange="toggleAll(this)"></th>
-        <th onclick="sortBy('label')">Label ↕</th>
-        <th onclick="sortBy('plan')">Plan ↕</th>
-        <th onclick="sortBy('active')">Status ↕</th>
-        <th onclick="sortBy('used_today')">Usage ↕</th>
-        <th onclick="sortBy('expires_at')">Expires ↕</th>
-        <th onclick="sortBy('total_requests')">Total ↕</th>
-        <th>Actions</th>
-      </tr></thead>
-      <tbody id="keys-rows"></tbody>
-    </table>
+
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th class="checkbox-col"><input type="checkbox" id="sel-all" onchange="toggleAll(this)"></th>
+          <th onclick="sortBy('label')">Client Label ↕</th>
+          <th onclick="sortBy('plan')">Plan ↕</th>
+          <th onclick="sortBy('active')">Status ↕</th>
+          <th onclick="sortBy('used_today')">Today's Quota ↕</th>
+          <th onclick="sortBy('expires_at')">Expiry ↕</th>
+          <th onclick="sortBy('total_requests')">Total Hits ↕</th>
+          <th>Quick Actions</th>
+        </tr></thead>
+        <tbody id="keys-rows"></tbody>
+      </table>
+    </div>
   </div>
 
   <div class="panel" id="p-config">
-    <h2>⚙️ Configuration</h2>
-    <div class="desc">Change everything from panel — no redeploy.</div>
-    <div class="grid">
-      <div class="field"><label>Vehicle API URL</label><input id="c-api_url"></div>
-      <div class="field"><label>Timeout (s)</label><input id="c-timeout" type="number"></div>
-      <div class="field"><label>Retries</label><input id="c-retries" type="number"></div>
-      <div class="field"><label>Rate / min</label><input id="c-rate_min" type="number"></div>
-      <div class="field"><label>Rate / 5min</label><input id="c-rate_5min" type="number"></div>
-      <div class="field"><label>Block Hours</label><input id="c-block_hours" type="number"></div>
-      <div class="field"><label>Default Key Days</label><input id="c-default_key_days" type="number"></div>
-      <div class="field"><label>Maintenance</label>
-        <select id="c-maintenance"><option value="0">OFF</option><option value="1">ON</option></select></div>
+    <div class="panel-head">
+      <div>
+        <h2>⚙️ Gateway & Rate-Limit Configuration</h2>
+        <div class="desc">Live runtime settings — applies immediately without server restart.</div>
+      </div>
     </div>
-    <h2 style="font-size:15px;margin-top:22px">🍪 VAHAN Cookies</h2>
     <div class="grid">
-      <div class="field"><label>JSESSIONID</label><input id="c-cookie_jsessionid"></div>
-      <div class="field"><label>SERVERID_175</label><input id="c-cookie_serverid_175"></div>
-      <div class="field"><label>SERVERID_135</label><input id="c-cookie_serverid_135"></div>
+      <div class="field"><label>Upstream Vehicle API URL</label><input id="c-api_url"></div>
+      <div class="field"><label>Request Timeout (sec)</label><input id="c-timeout" type="number" min="1"></div>
+      <div class="field"><label>Max Retries</label><input id="c-retries" type="number" min="1"></div>
+      <div class="field"><label>Per-Minute Rate Limit</label><input id="c-rate_min" type="number" min="1"></div>
+      <div class="field"><label>5-Minute Burst Limit</label><input id="c-rate_5min" type="number" min="1"></div>
+      <div class="field"><label>Block Duration (Hours)</label><input id="c-block_hours" type="number" min="1"></div>
+      <div class="field"><label>Default Key Expiry (Days)</label><input id="c-default_key_days" type="number" min="0"></div>
+      <div class="field"><label>Maintenance Mode</label>
+        <select id="c-maintenance"><option value="0">OFF (Operational)</option><option value="1">ON (503 Maintenance)</option></select></div>
     </div>
-    <div class="row"><button class="btn btn-primary" onclick="saveConfig()">💾 Save</button></div>
+    <h2 style="font-size:15px;margin:24px 0 12px;color:#334155">🍪 Parivahan / VAHAN Session Cookies</h2>
+    <div class="grid">
+      <div class="field"><label>JSESSIONID</label><input id="c-cookie_jsessionid" placeholder="Paste JSESSIONID"></div>
+      <div class="field"><label>SERVERID_175</label><input id="c-cookie_serverid_175" placeholder="Paste SERVERID_175"></div>
+      <div class="field"><label>SERVERID_135</label><input id="c-cookie_serverid_135" placeholder="Paste SERVERID_135"></div>
+    </div>
+    <div class="row"><button class="btn btn-success" onclick="saveConfig()">💾 Save Configuration</button></div>
   </div>
 
   <div class="panel" id="p-branding">
-    <h2>🎨 Branding</h2>
-    <div class="desc">Appears on landing page, API responses, login.</div>
+    <div class="panel-head">
+      <div>
+        <h2>🎨 White-Label Branding</h2>
+        <div class="desc">Customize brand identity shown on landing page, JSON responses, and docs.</div>
+      </div>
+    </div>
     <div class="grid">
       <div class="field"><label>Brand Name</label><input id="c-brand_name"></div>
-      <div class="field"><label>Site Title</label><input id="c-site_title"></div>
-      <div class="field"><label>Telegram</label><input id="c-telegram"></div>
-      <div class="field"><label>Join Link</label><input id="c-join_link"></div>
+      <div class="field"><label>Browser Tab Title</label><input id="c-site_title"></div>
+      <div class="field"><label>Support Telegram Handle</label><input id="c-telegram"></div>
+      <div class="field"><label>Channel / Join Link</label><input id="c-join_link"></div>
     </div>
-    <div class="row"><button class="btn btn-primary" onclick="saveBranding()">💾 Save</button>
-    <a href="/" target="_blank" class="btn btn-ghost">👁 Preview</a></div>
+    <div class="row">
+      <button class="btn btn-success" onclick="saveBranding()">💾 Save Branding</button>
+      <a href="/" target="_blank" class="btn btn-info">👁 Preview Landing Page</a>
+    </div>
   </div>
 
   <div class="panel" id="p-tester">
-    <h2>🧪 Live Tester</h2>
-    <div class="desc">Test /info endpoint directly from panel.</div>
-    <div class="grid">
-      <div class="field"><label>API Key</label><input id="t-key" placeholder="rdx_..."></div>
-      <div class="field"><label>Vehicle</label><input id="t-vehicle" value="DL9C0001"></div>
+    <div class="panel-head">
+      <div>
+        <h2>🧪 Live API Playground</h2>
+        <div class="desc">Send real test requests to /info and inspect latency + JSON payload.</div>
+      </div>
     </div>
-    <div class="row"><button class="btn btn-primary" onclick="testApi()">🚀 Send</button></div>
-    <pre id="t-json" style="background:var(--bg);border:1px solid var(--border);
-      padding:18px;border-radius:10px;font-family:'JetBrains Mono',monospace;
-      font-size:12px;color:#6ee7b7;overflow-x:auto;margin-top:16px;max-height:500px">
-// Response here</pre>
+    <div class="grid">
+      <div class="field"><label>X-API-Key</label><input id="t-key" placeholder="rdx_..."></div>
+      <div class="field"><label>Registration Number</label><input id="t-vehicle" value="DL9C0001"></div>
+    </div>
+    <div class="row"><button class="btn btn-success" onclick="testApi()">🚀 Execute Request</button></div>
+    <pre id="t-json" style="background:#f8fafc;border:1px solid #cbd5e1;
+      padding:18px;border-radius:12px;font-family:'JetBrains Mono',monospace;
+      font-size:12px;color:#0f172a;overflow-x:auto;margin-top:16px;max-height:500px;line-height:1.6">// JSON response will appear here...</pre>
   </div>
 
   <div class="panel" id="p-stats">
-    <h2>📊 Analytics</h2>
-    <div class="desc">Real-time overview + 7-day chart.</div>
+    <div class="panel-head">
+      <div>
+        <h2>📊 Traffic & Usage Analytics</h2>
+        <div class="desc">Real-time key statistics and 7-day request volume breakdown.</div>
+      </div>
+    </div>
     <div class="stat-grid" id="stats-grid"></div>
-    <h3 style="font-size:14px;margin-top:22px;color:var(--muted)">Last 7 Days</h3>
+    <h3 style="font-size:14px;margin-top:20px;color:#334155">7-Day Request Volume</h3>
     <div class="chart" id="chart"></div>
-    <div id="chart-labels" style="display:flex;gap:8px;margin-top:6px"></div>
+    <div id="chart-labels" style="display:flex;gap:10px;margin-top:6px"></div>
   </div>
 
   <div class="panel" id="p-audit">
-    <h2>📜 Audit Log</h2>
-    <div class="desc">Last 500 admin actions.</div>
-    <button class="btn btn-ghost btn-sm" onclick="loadAudit()" style="margin-bottom:14px">🔄 Refresh</button>
+    <div class="panel-head">
+      <div>
+        <h2>📜 Security & Admin Audit Log</h2>
+        <div class="desc">Immutable log of the last 500 administrative actions.</div>
+      </div>
+      <button class="btn btn-secondary btn-sm" onclick="loadAudit()">🔄 Refresh Log</button>
+    </div>
     <div id="audit-log"></div>
   </div>
 
   <div class="panel" id="p-pages">
-    <h2>🌐 Public Pages</h2>
-    <div class="desc">Preview and open public pages.</div>
+    <div class="panel-head">
+      <div>
+        <h2>🌐 Public Endpoints & Portals</h2>
+        <div class="desc">Quick links to developer documentation, live status, and OpenAPI schema.</div>
+      </div>
+    </div>
     <div class="row">
-      <a href="/" target="_blank" class="btn btn-ghost">🏠 Landing Page</a>
-      <a href="/docs" target="_blank" class="btn btn-ghost">📚 API Docs</a>
-      <a href="/status" target="_blank" class="btn btn-ghost">📊 Status Page</a>
-      <a href="/openapi.json" target="_blank" class="btn btn-ghost">📄 OpenAPI Spec</a>
+      <a href="/" target="_blank" class="btn btn-primary">🏠 Landing Portal</a>
+      <a href="/docs" target="_blank" class="btn btn-info">📚 Interactive Swagger Docs</a>
+      <a href="/status" target="_blank" class="btn btn-success">📊 Public Status Page</a>
+      <a href="/openapi.json" target="_blank" class="btn btn-warning">📄 OpenAPI 3.0 JSON</a>
     </div>
   </div>
 
-  <div class="tele">👑 RDX KING · <a href="https://t.me/itzrdxking">@itzrdxking</a> · Join <b>RDXBIO2</b></div>
+  <div class="tele">👑 RDX KING API Gateway · <a href="https://t.me/itzrdxking">@itzrdxking</a> · Join <b>RDXBIO2</b></div>
 </div>
 <div class="toast" id="toast"></div>
 
@@ -1012,31 +1190,53 @@ let SORT_KEY = 'created', SORT_DIR = -1;
 let CFG = {};
 const PLAN_LIMITS = {free:100,basic:1000,pro:10000,unlimited:999999};
 
-function toggleTheme() {
-  const cur = document.documentElement.getAttribute('data-theme');
-  const next = cur === 'light' ? 'dark' : 'light';
-  document.documentElement.setAttribute('data-theme', next);
-  localStorage.setItem('theme', next);
-  document.getElementById('theme-btn').textContent = next === 'light' ? '☀️' : '🌙';
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, m => ({
+    '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+  }[m]));
 }
-(function initTheme(){
-  const saved = localStorage.getItem('theme') || 'dark';
-  document.documentElement.setAttribute('data-theme', saved);
-  const btn = document.getElementById('theme-btn');
-  if (btn) btn.textContent = saved === 'light' ? '☀️' : '🌙';
-})();
 
-function toast(m, err) {
+function toast(m, type='ok') {
   const t = document.getElementById('toast');
   t.textContent = m;
-  t.className = 'toast show' + (err ? ' err' : '');
-  setTimeout(() => t.className = 'toast', 2500);
+  t.className = 'toast show ' + type;
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => { t.className = 'toast'; }, 2600);
+}
+
+function copyKeyFromBtn(btn) {
+  const txt = btn.getAttribute('data-key') || '';
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(() => toast('Copied to clipboard ✓', 'ok')).catch(() => fallbackCopy(txt));
+  } else {
+    fallbackCopy(txt);
+  }
+}
+
+function fallbackCopy(txt) {
+  const ta = document.createElement('textarea');
+  ta.value = txt;
+  document.body.appendChild(ta);
+  ta.select();
+  document.execCommand('copy');
+  document.body.removeChild(ta);
+  toast('Copied to clipboard ✓', 'ok');
+}
+
+function renderKeyBanner(title, rawKey) {
+  document.getElementById('newkey-box').innerHTML = `
+    <div class="newkey"><span class="close-x" onclick="this.parentElement.remove()">✕</span>
+    <b>${esc(title)}</b><br><br>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+      <code style="background:#fff;padding:8px 12px;border-radius:8px;border:1px solid #a7f3d0;font-size:13px">${esc(rawKey)}</code>
+      <button type="button" class="btn btn-success btn-sm" data-key="${esc(rawKey)}" onclick="copyKeyFromBtn(this)">📋 Copy Key</button>
+    </div></div>`;
 }
 
 function switchTab(id, el) {
   document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
   document.querySelectorAll('.panel').forEach(x => x.classList.remove('active'));
-  el.classList.add('active');
+  if (el) el.classList.add('active');
   document.getElementById('p-' + id).classList.add('active');
   if (id === 'config' || id === 'branding') loadConfig();
   if (id === 'stats') loadStats();
@@ -1055,14 +1255,16 @@ function sortBy(key) {
 }
 
 function isExpired(k) {
-  return k.expires_at && new Date(k.expires_at) < new Date();
+  return Boolean(k.expires_at && new Date(k.expires_at) < new Date());
 }
 
 function renderKeys() {
-  const q = (document.getElementById('search').value || '').toLowerCase();
+  const q = (document.getElementById('search').value || '').toLowerCase().trim();
   const f = document.getElementById('filter-status').value;
   let rows = ALL_KEYS.filter(k => {
-    if (q && !k.label.toLowerCase().includes(q) && !k.id.includes(q)) return false;
+    const lbl = String(k.label || '').toLowerCase();
+    const kid = String(k.id || '').toLowerCase();
+    if (q && !lbl.includes(q) && !kid.includes(q)) return false;
     if (f === 'active' && (k.active !== '1' || isExpired(k))) return false;
     if (f === 'disabled' && k.active === '1') return false;
     if (f === 'expired' && !isExpired(k)) return false;
@@ -1070,114 +1272,148 @@ function renderKeys() {
   });
   rows.sort((a, b) => {
     const av = a[SORT_KEY], bv = b[SORT_KEY];
-    if (typeof av === 'number') return (av - bv) * SORT_DIR;
-    return String(av || '').localeCompare(String(bv || '')) * SORT_DIR;
+    if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * SORT_DIR;
+    return String(av ?? '').localeCompare(String(bv ?? '')) * SORT_DIR;
   });
-  document.getElementById('keys-rows').innerHTML = rows.map(k => {
-    const pct = Math.min(100, (k.used_today / k.daily_limit) * 100);
+  document.getElementById('keys-rows').innerHTML = rows.length ? rows.map(k => {
+    const lim = Math.max(1, Number(k.daily_limit || 100));
+    const used = Number(k.used_today || 0);
+    const pct = Math.min(100, (used / lim) * 100);
     const cls = pct >= 100 ? 'usage-full' : pct >= 80 ? 'usage-warn' : 'usage-ok';
     const exp = isExpired(k);
-    const expBadge = !k.expires_at ? '<span style="color:var(--dim);font-size:11px">never</span>'
-      : exp ? `<span class="badge b-exp">EXPIRED</span>`
-      : `<span style="font-size:11px">${k.expires_at.slice(0,10)}</span>`;
+    const expBadge = !k.expires_at
+      ? '<span style="color:#64748b;font-size:12px">Lifetime</span>'
+      : exp
+      ? '<span class="badge b-exp">EXPIRED</span>'
+      : `<span style="font-size:12px;font-family:'JetBrains Mono',monospace">${esc(String(k.expires_at).slice(0,10))}</span>`;
+    const isActive = k.active === '1' && !exp;
     return `<tr>
-      <td class="checkbox-col"><input type="checkbox" class="key-cb" data-id="${k.id}"></td>
-      <td><div class="k-label">${k.label}</div><div class="k-id">${k.id}</div></td>
-      <td><span class="badge b-plan">${k.plan}</span></td>
-      <td><span class="badge ${k.active==='1' && !exp?'b-on':'b-off'}">${exp?'EXPIRED':k.active==='1'?'ACTIVE':'DISABLED'}</span></td>
+      <td class="checkbox-col"><input type="checkbox" class="key-cb" data-id="${esc(k.id)}"></td>
+      <td><div class="k-label">${esc(k.label)}</div><div class="k-id">ID: ${esc(k.id)}</div></td>
+      <td><span class="badge b-plan">${esc(k.plan)}</span></td>
+      <td><span class="badge ${isActive?'b-on':'b-off'}">${exp?'EXPIRED':k.active==='1'?'ACTIVE':'DISABLED'}</span></td>
       <td><div class="usage-bar"><div class="usage-fill ${cls}" style="width:${pct}%"></div></div>
-        <span class="k-id">${k.used_today}/${k.daily_limit}</span></td>
+        <span class="k-id">${used}/${lim}</span></td>
       <td>${expBadge}</td>
-      <td>${k.total_requests}</td>
-      <td style="display:flex;gap:4px;flex-wrap:wrap">
-        <button class="btn btn-ghost btn-sm" onclick="upgradeKey('${k.id}','${k.label}')">⬆</button>
-        <button class="btn btn-ghost btn-sm" onclick="toggleKey('${k.id}',${k.active==='1'})">
-          ${k.active==='1'?'⏸':'▶'}</button>
-        <button class="btn btn-ghost btn-sm" onclick="rotateKey('${k.id}','${k.label}')" title="Rotate">🔄</button>
-        <button class="btn btn-danger btn-sm" onclick="deleteKey('${k.id}','${k.label}')">🗑</button>
+      <td><b>${esc(k.total_requests)}</b></td>
+      <td>
+        <div style="display:flex;gap:5px;flex-wrap:wrap">
+          <button type="button" class="btn btn-info btn-sm" onclick="upgradeKey('${esc(k.id)}','${esc(k.label)}')" title="Upgrade Plan">⬆ Plan</button>
+          <button type="button" class="btn ${k.active==='1'?'btn-warning':'btn-success'} btn-sm" onclick="toggleKey('${esc(k.id)}',${k.active==='1'})">
+            ${k.active==='1'?'⏸ Pause':'▶ Enable'}</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="rotateKey('${esc(k.id)}','${esc(k.label)}')" title="Rotate Secret">🔄 Rotate</button>
+          <button type="button" class="btn btn-danger btn-sm" onclick="deleteKey('${esc(k.id)}','${esc(k.label)}')" title="Delete">🗑</button>
+        </div>
       </td>
     </tr>`;
-  }).join('');
+  }).join('') : '<tr><td colspan="8" style="text-align:center;padding:28px;color:#64748b">No API keys found matching filter.</td></tr>';
 }
 
 async function loadKeys() {
-  const res = await fetch('/admin/api/keys');
-  const d = await res.json();
-  ALL_KEYS = d.keys;
-  renderKeys();
+  try {
+    const res = await fetch('/admin/api/keys');
+    if (!res.ok) return;
+    const d = await res.json();
+    ALL_KEYS = Array.isArray(d.keys) ? d.keys : [];
+    renderKeys();
+  } catch (e) {
+    console.error(e);
+  }
 }
 
 async function createKey() {
   const label = document.getElementById('k-label').value.trim();
-  if (!label) return toast('Label required', true);
+  if (!label) return toast('Client label is required', 'err');
   const body = {
     label,
     plan: document.getElementById('k-plan').value,
-    daily_limit: parseInt(document.getElementById('k-limit').value),
-    days: parseInt(document.getElementById('k-days').value),
-    notes: document.getElementById('k-notes').value
+    daily_limit: Math.max(1, parseInt(document.getElementById('k-limit').value, 10) || 100),
+    days: Math.max(0, parseInt(document.getElementById('k-days').value, 10) || 0),
+    notes: document.getElementById('k-notes').value.trim()
   };
-  const res = await fetch('/admin/api/keys',
-    {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  const res = await fetch('/admin/api/keys', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
   const d = await res.json();
-  document.getElementById('newkey-box').innerHTML = `
-    <div class="newkey"><span class="close-x" onclick="this.parentElement.remove()">✕</span>
-    ✅ Key created — copy now, shows only once:<br><br><b>${d.key}</b></div>`;
-  toast('Key created ✓');
+  if (!res.ok) return toast(d.error || 'Failed to create key', 'err');
+  renderKeyBanner('✅ API Key Generated (Save it now — shown only once):', d.key);
+  toast('New API key created ✓', 'ok');
   document.getElementById('k-label').value = '';
-  loadKeys(); loadStats();
+  document.getElementById('k-notes').value = '';
+  loadKeys();
+  loadStats();
 }
 
 async function upgradeKey(id, label) {
-  const choice = prompt(`Upgrade key "${label}"\n\nEnter: free / basic / pro / unlimited\nOr custom limit like: 500`, 'pro');
+  const choice = prompt(`Upgrade "${label}"\n\nEnter plan: free / basic / pro / unlimited\nOr custom daily limit (e.g. 5000):`, 'pro');
   if (!choice) return;
+  const trimmed = choice.trim().toLowerCase();
   let patch = {};
-  if (PLAN_LIMITS[choice] !== undefined) {
-    patch = { plan: choice, daily_limit: PLAN_LIMITS[choice] };
-  } else if (!isNaN(parseInt(choice))) {
-    patch = { daily_limit: parseInt(choice) };
-  } else return toast('Invalid input', true);
-  await fetch('/admin/api/keys/'+id,
-    {method:'PATCH', headers:{'Content-Type':'application/json'}, body: JSON.stringify(patch)});
-  toast(`Updated → ${choice}`);
+  if (Object.prototype.hasOwnProperty.call(PLAN_LIMITS, trimmed)) {
+    patch = { plan: trimmed, daily_limit: PLAN_LIMITS[trimmed] };
+  } else if (/^\d+$/.test(trimmed) && parseInt(trimmed, 10) > 0) {
+    patch = { daily_limit: parseInt(trimmed, 10) };
+  } else {
+    return toast('Invalid plan or number', 'err');
+  }
+  const res = await fetch('/admin/api/keys/' + encodeURIComponent(id), {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(patch)
+  });
+  if (!res.ok) return toast('Upgrade failed', 'err');
+  toast(`Updated "${label}" → ${trimmed}`, 'ok');
   loadKeys();
 }
 
 async function toggleKey(id, active) {
-  await fetch('/admin/api/keys/'+id,
-    {method:'PATCH', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({active: !active})});
-  toast(active ? 'Disabled' : 'Enabled');
+  const res = await fetch('/admin/api/keys/' + encodeURIComponent(id), {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({active: !active})
+  });
+  if (!res.ok) return toast('Status update failed', 'err');
+  toast(active ? 'Key paused' : 'Key enabled', 'ok');
   loadKeys();
 }
 
 async function rotateKey(id, label) {
-  if (!confirm(`Rotate "${label}"?\nOld key will be revoked instantly.`)) return;
-  const res = await fetch('/admin/api/keys/'+id+'/rotate', {method:'POST'});
+  if (!confirm(`Rotate secret for "${label}"?\nThe old key will stop working immediately.`)) return;
+  const res = await fetch('/admin/api/keys/' + encodeURIComponent(id) + '/rotate', {method: 'POST'});
   const d = await res.json();
-  document.getElementById('newkey-box').innerHTML = `
-    <div class="newkey"><span class="close-x" onclick="this.parentElement.remove()">✕</span>
-    🔄 <b>Rotated "${label}"</b> — new key (old revoked):<br><br><b>${d.key}</b></div>`;
-  toast('Key rotated');
+  if (!res.ok) return toast(d.error || 'Rotation failed', 'err');
+  renderKeyBanner(`🔄 Key Rotated for "${label}" (Old key revoked):`, d.key);
+  toast('Key rotated ✓', 'ok');
   loadKeys();
 }
 
 async function deleteKey(id, label) {
-  if (!confirm(`Delete "${label}" permanently?`)) return;
-  await fetch('/admin/api/keys/'+id, {method:'DELETE'});
-  toast('Deleted'); loadKeys(); loadStats();
+  if (!confirm(`Permanently delete "${label}"?`)) return;
+  const res = await fetch('/admin/api/keys/' + encodeURIComponent(id), {method: 'DELETE'});
+  if (!res.ok) return toast('Delete failed', 'err');
+  toast('Key deleted', 'ok');
+  loadKeys();
+  loadStats();
 }
 
 function toggleAll(cb) {
-  document.querySelectorAll('.key-cb').forEach(x => x.checked = cb.checked);
+  document.querySelectorAll('.key-cb').forEach(x => { x.checked = cb.checked; });
 }
 
 async function bulkDelete() {
-  const ids = [...document.querySelectorAll('.key-cb:checked')].map(x => x.dataset.id);
-  if (!ids.length) return toast('None selected', true);
-  if (!confirm(`Delete ${ids.length} keys?`)) return;
-  for (const id of ids) await fetch('/admin/api/keys/'+id, {method:'DELETE'});
-  toast(`Deleted ${ids.length} keys`); loadKeys(); loadStats();
+  const ids = [...document.querySelectorAll('.key-cb:checked')].map(x => x.dataset.id).filter(Boolean);
+  if (!ids.length) return toast('No keys selected', 'err');
+  if (!confirm(`Delete ${ids.length} selected keys?`)) return;
+  for (const id of ids) {
+    await fetch('/admin/api/keys/' + encodeURIComponent(id), {method: 'DELETE'});
+  }
+  const selAll = document.getElementById('sel-all');
+  if (selAll) selAll.checked = false;
+  toast(`Deleted ${ids.length} keys`, 'ok');
+  loadKeys();
+  loadStats();
 }
 
 function exportCSV() {
@@ -1185,12 +1421,17 @@ function exportCSV() {
 }
 
 async function loadConfig() {
-  const res = await fetch('/admin/api/config');
-  CFG = await res.json();
-  Object.keys(CFG).forEach(k => {
-    const el = document.getElementById('c-' + k);
-    if (el) el.value = CFG[k];
-  });
+  try {
+    const res = await fetch('/admin/api/config');
+    if (!res.ok) return;
+    CFG = await res.json();
+    Object.keys(CFG).forEach(k => {
+      const el = document.getElementById('c-' + k);
+      if (el) el.value = CFG[k];
+    });
+  } catch (e) {
+    console.error(e);
+  }
 }
 
 async function saveConfig() {
@@ -1201,9 +1442,13 @@ async function saveConfig() {
     const el = document.getElementById('c-' + k);
     if (el) patch[k] = el.value;
   });
-  await fetch('/admin/api/config',
-    {method:'PATCH', headers:{'Content-Type':'application/json'}, body: JSON.stringify(patch)});
-  toast('Config saved ✓');
+  const res = await fetch('/admin/api/config', {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(patch)
+  });
+  if (!res.ok) return toast('Save failed', 'err');
+  toast('Configuration saved ✓', 'ok');
 }
 
 async function saveBranding() {
@@ -1212,60 +1457,78 @@ async function saveBranding() {
     const el = document.getElementById('c-' + k);
     if (el) patch[k] = el.value;
   });
-  await fetch('/admin/api/config',
-    {method:'PATCH', headers:{'Content-Type':'application/json'}, body: JSON.stringify(patch)});
-  toast('Branding saved ✓');
+  const res = await fetch('/admin/api/config', {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(patch)
+  });
+  if (!res.ok) return toast('Branding save failed', 'err');
+  toast('Branding updated ✓', 'ok');
 }
 
 async function testApi() {
   const key = document.getElementById('t-key').value.trim();
   const veh = document.getElementById('t-vehicle').value.trim().toUpperCase();
-  if (!key) return toast('Key required', true);
-  document.getElementById('t-json').textContent = '// loading...';
+  if (!key) return toast('Enter an API key first', 'err');
+  document.getElementById('t-json').textContent = '// Fetching response...';
   const start = Date.now();
   try {
-    const res = await fetch('/info?vehicle=' + encodeURIComponent(veh),
-      {headers: {'X-API-Key': key}});
+    const res = await fetch('/info?vehicle=' + encodeURIComponent(veh), {
+      headers: {'X-API-Key': key}
+    });
     const d = await res.json();
-    d._status = res.status; d._ms = Date.now() - start;
+    d._http_status = res.status;
+    d._latency_ms = Date.now() - start;
     document.getElementById('t-json').textContent = JSON.stringify(d, null, 2);
-  } catch(e) {
-    document.getElementById('t-json').textContent = '// Error: ' + e.message;
+  } catch (e) {
+    document.getElementById('t-json').textContent = '// Request failed: ' + e.message;
   }
 }
 
 async function loadStats() {
-  const res = await fetch('/admin/api/stats');
-  const d = await res.json();
-  document.getElementById('stats-grid').innerHTML = `
-    <div class="stat"><div class="lbl">Total Keys</div><div class="val">${d.total_keys}</div></div>
-    <div class="stat"><div class="lbl">Active</div><div class="val">${d.active_keys}</div></div>
-    <div class="stat"><div class="lbl">Today</div><div class="val">${d.requests_today}</div></div>
-    <div class="stat"><div class="lbl">Total</div><div class="val">${d.total_requests}</div></div>`;
-  const chart = document.getElementById('chart');
-  const labels = document.getElementById('chart-labels');
-  const days = d.chart || [];
-  const max = Math.max(1, ...days.map(x => x.count));
-  chart.innerHTML = days.map(x => 
-    `<div class="bar" data-v="${x.count}" style="height:${(x.count/max)*100}%"></div>`
-  ).join('');
-  labels.innerHTML = days.map(x => 
-    `<div class="bar-lbl" style="flex:1">${x.date.slice(5)}</div>`
-  ).join('');
+  try {
+    const res = await fetch('/admin/api/stats');
+    if (!res.ok) return;
+    const d = await res.json();
+    document.getElementById('stats-grid').innerHTML = `
+      <div class="stat"><div class="lbl">Total Keys</div><div class="val">${esc(d.total_keys)}</div></div>
+      <div class="stat"><div class="lbl">Active Keys</div><div class="val" style="color:#10b981">${esc(d.active_keys)}</div></div>
+      <div class="stat"><div class="lbl">Requests Today</div><div class="val" style="color:#0284c7">${esc(d.requests_today)}</div></div>
+      <div class="stat"><div class="lbl">All-Time Hits</div><div class="val" style="color:#0f172a">${esc(d.total_requests)}</div></div>`;
+    const chart = document.getElementById('chart');
+    const labels = document.getElementById('chart-labels');
+    const days = Array.isArray(d.chart) ? d.chart : [];
+    const max = Math.max(1, ...days.map(x => Number(x.count || 0)));
+    chart.innerHTML = days.map(x =>
+      `<div class="bar" data-v="${esc(x.count)} hits" style="height:${Math.max(4,(Number(x.count || 0)/max)*100)}%"></div>`
+    ).join('');
+    labels.innerHTML = days.map(x =>
+      `<div class="bar-lbl" style="flex:1">${esc(String(x.date || '').slice(5))}</div>`
+    ).join('');
+  } catch (e) {
+    console.error(e);
+  }
 }
 
 async function loadAudit() {
-  const res = await fetch('/admin/api/audit');
-  const d = await res.json();
-  document.getElementById('audit-log').innerHTML = d.entries.map(e => `
-    <div class="audit-row">
-      <span class="ts">${e.ts.slice(0,19).replace('T',' ')}</span>
-      <span class="act">${e.action}</span>
-      <span>${e.detail}</span>
-    </div>`).join('');
+  try {
+    const res = await fetch('/admin/api/audit');
+    if (!res.ok) return;
+    const d = await res.json();
+    const entries = Array.isArray(d.entries) ? d.entries : [];
+    document.getElementById('audit-log').innerHTML = entries.length ? entries.map(e => `
+      <div class="audit-row">
+        <span class="ts">${esc(String(e.ts || '').slice(0,19).replace('T',' '))}</span>
+        <span class="act">${esc(e.action)}</span>
+        <span style="color:#334155;font-weight:500">${esc(e.detail)}</span>
+      </div>`).join('') : '<div style="padding:20px;color:#64748b">No audit entries yet.</div>';
+  } catch (e) {
+    console.error(e);
+  }
 }
 
-loadKeys(); loadConfig();
+loadKeys();
+loadConfig();
 setInterval(loadKeys, 15000);
 </script></body></html>
 """
@@ -1284,14 +1547,17 @@ def api_list_keys():
     out = []
     for kid in r.hgetall("apikey_index").keys():
         d = r.hgetall(f"apikey:{kid}")
-        if not d: continue
-        used = int(r.get(today(kid)) or 0)
+        if not d:
+            continue
+        used = _safe_int(r.get(today(kid)), 0, 0)
         out.append({
-            "id": kid, "label": d.get("label"), "plan": d.get("plan"),
-            "active": d.get("active"),
-            "daily_limit": int(d.get("daily_limit", 100)),
+            "id": kid,
+            "label": d.get("label", ""),
+            "plan": d.get("plan", "free"),
+            "active": d.get("active", "0"),
+            "daily_limit": _safe_int(d.get("daily_limit"), 100, 1),
             "used_today": used,
-            "total_requests": d.get("total_requests", "0"),
+            "total_requests": _safe_int(d.get("total_requests"), 0, 0),
             "last_used": d.get("last_used", "") or None,
             "expires_at": d.get("expires_at", ""),
             "notes": d.get("notes", ""),
@@ -1303,38 +1569,53 @@ def api_list_keys():
 @app.route("/admin/api/keys", methods=["POST"])
 @admin_required
 def api_create_key():
-    b = request.get_json() or {}
+    b = request.get_json(silent=True) or {}
     label = (b.get("label") or "").strip()
-    if not label: return jsonify({"error": "label required"}), 400
-    plan = b.get("plan", "free")
-    limit = int(b.get("daily_limit", PLAN_LIMITS.get(plan, 100)))
-    days = int(b.get("days", 30))
-    raw, kid = create_key(label, plan, limit, b.get("notes", ""), days)
-    return jsonify({"key": raw, "id": kid, "label": label, "plan": plan,
-                    "daily_limit": limit, "days": days})
+    if not label:
+        return jsonify({"error": "label required"}), 400
+    plan = str(b.get("plan", "free")).strip().lower()
+    if plan not in PLAN_LIMITS:
+        plan = "free"
+    limit = _safe_int(b.get("daily_limit"), PLAN_LIMITS[plan], 1, 9999999)
+    days = _safe_int(b.get("days"), 30, 0, 36500)
+    notes = str(b.get("notes") or "").strip()
+    raw, kid = create_key(label, plan, limit, notes, days)
+    return jsonify({
+        "key": raw,
+        "id": kid,
+        "label": label,
+        "plan": plan,
+        "daily_limit": limit,
+        "days": days,
+    })
 
 @app.route("/admin/api/keys/<kid>", methods=["PATCH"])
 @admin_required
 def api_update_key(kid):
-    b = request.get_json() or {}
+    if not r.hgetall(f"apikey:{kid}"):
+        return jsonify({"error": "not found"}), 404
+    b = request.get_json(silent=True) or {}
     if "active" in b:
         r.hset(f"apikey:{kid}", "active", "1" if b["active"] else "0")
         audit("key." + ("enable" if b["active"] else "disable"), kid)
     if "daily_limit" in b:
-        r.hset(f"apikey:{kid}", "daily_limit", str(b["daily_limit"]))
-        audit("key.limit", f"{kid} → {b['daily_limit']}")
+        new_lim = _safe_int(b["daily_limit"], 100, 1, 9999999)
+        r.hset(f"apikey:{kid}", "daily_limit", str(new_lim))
+        audit("key.limit", f"{kid} → {new_lim}")
     if "plan" in b:
-        r.hset(f"apikey:{kid}", "plan", b["plan"])
-        audit("key.upgrade", f"{kid} → {b['plan']}")
-        tg_notify(f"⬆ Key upgraded: <code>{kid}</code> → <b>{b['plan']}</b>")
+        new_plan = str(b["plan"]).strip().lower()
+        r.hset(f"apikey:{kid}", "plan", new_plan)
+        audit("key.upgrade", f"{kid} → {new_plan}")
+        tg_notify(f"⬆ Key upgraded: <code>{kid}</code> → <b>{new_plan}</b>")
     if "expires_at" in b:
-        r.hset(f"apikey:{kid}", "expires_at", b["expires_at"])
+        r.hset(f"apikey:{kid}", "expires_at", str(b["expires_at"] or ""))
         audit("key.expiry", f"{kid} → {b['expires_at']}")
-    if "label" in b:
-        r.hset(f"apikey:{kid}", "label", b["label"])
-        r.hset("apikey_index", kid, b["label"])
+    if "label" in b and str(b["label"]).strip():
+        lbl = str(b["label"]).strip()
+        r.hset(f"apikey:{kid}", "label", lbl)
+        r.hset("apikey_index", kid, lbl)
     if "notes" in b:
-        r.hset(f"apikey:{kid}", "notes", b["notes"])
+        r.hset(f"apikey:{kid}", "notes", str(b["notes"] or ""))
     return jsonify({"ok": True})
 
 @app.route("/admin/api/keys/<kid>", methods=["DELETE"])
@@ -1351,12 +1632,13 @@ def api_delete_key(kid):
 @admin_required
 def api_rotate_key(kid):
     d = r.hgetall(f"apikey:{kid}")
-    if not d: return jsonify({"error": "not found"}), 404
+    if not d:
+        return jsonify({"error": "not found"}), 404
     new_raw = "rdx_" + secrets.token_urlsafe(24)
     r.hset(f"apikey:{kid}", "hash", _hash(new_raw))
-    audit("key.rotate", f"{d.get('label')}")
-    tg_notify(f"🔄 Key rotated: <code>{d.get('label')}</code>")
-    return jsonify({"key": new_raw, "id": kid, "label": d.get("label")})
+    audit("key.rotate", f"{d.get('label', kid)}")
+    tg_notify(f"🔄 Key rotated: <code>{d.get('label', kid)}</code>")
+    return jsonify({"key": new_raw, "id": kid, "label": d.get("label", kid)})
 
 @app.route("/admin/api/config", methods=["GET"])
 @admin_required
@@ -1366,29 +1648,41 @@ def api_get_config():
 @app.route("/admin/api/config", methods=["PATCH"])
 @admin_required
 def api_set_config():
-    patch = request.get_json() or {}
+    patch = request.get_json(silent=True) or {}
     save_settings(patch)
-    audit("config.update", ", ".join(patch.keys()))
+    audit("config.update", ", ".join(k for k in patch.keys() if k in DEFAULT_SETTINGS))
     return jsonify({"ok": True, "settings": settings()})
 
 @app.route("/admin/api/stats")
 @admin_required
 def api_stats():
-    keys = r.hgetall("apikey_index").keys()
-    total = 0; active = 0; today_total = 0
+    keys = list(r.hgetall("apikey_index").keys())
+    total = 0
+    active = 0
+    today_total = 0
     for kid in keys:
         d = r.hgetall(f"apikey:{kid}")
-        if not d: continue
-        if d.get("active") == "1" and not is_expired(d): active += 1
-        total += int(d.get("total_requests", 0))
-        today_total += int(r.get(today(kid)) or 0)
+        if not d:
+            continue
+        if d.get("active") == "1" and not is_expired(d):
+            active += 1
+        total += _safe_int(d.get("total_requests"), 0, 0)
+        today_total += _safe_int(r.get(today(kid)), 0, 0)
+    now_dt = _utc_now()
     chart = []
     for i in range(6, -1, -1):
-        date = (datetime.utcnow() - timedelta(days=i)).strftime('%Y-%m-%d')
-        chart.append({"date": date, "count": int(r.get(f"analytics:{date}") or 0)})
-    return jsonify({"total_keys": len(keys), "active_keys": active,
-                    "requests_today": today_total, "total_requests": total,
-                    "chart": chart})
+        date_str = (now_dt - timedelta(days=i)).strftime('%Y-%m-%d')
+        chart.append({
+            "date": date_str,
+            "count": _safe_int(r.get(f"analytics:{date_str}"), 0, 0),
+        })
+    return jsonify({
+        "total_keys": len(keys),
+        "active_keys": active,
+        "requests_today": today_total,
+        "total_requests": total,
+        "chart": chart,
+    })
 
 @app.route("/admin/api/audit")
 @admin_required
@@ -1396,8 +1690,10 @@ def api_audit():
     raw = r.lrange("audit_log", 0, 499)
     out = []
     for e in raw:
-        try: out.append(json.loads(e))
-        except: pass
+        try:
+            out.append(json.loads(e))
+        except Exception:
+            pass
     return jsonify({"entries": out})
 
 @app.route("/admin/api/export.csv")
@@ -1405,18 +1701,33 @@ def api_audit():
 def api_export_csv():
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(["id","label","plan","active","daily_limit","used_today",
-                "total_requests","last_used","expires_at","created","notes"])
+    w.writerow([
+        "id", "label", "plan", "active", "daily_limit", "used_today",
+        "total_requests", "last_used", "expires_at", "created", "notes"
+    ])
     for kid in r.hgetall("apikey_index").keys():
         d = r.hgetall(f"apikey:{kid}")
-        if not d: continue
-        w.writerow([kid, d.get("label"), d.get("plan"), d.get("active"),
-                    d.get("daily_limit"), int(r.get(today(kid)) or 0),
-                    d.get("total_requests"), d.get("last_used"),
-                    d.get("expires_at"), d.get("created"), d.get("notes","")])
+        if not d:
+            continue
+        w.writerow([
+            kid,
+            d.get("label", ""),
+            d.get("plan", ""),
+            d.get("active", ""),
+            d.get("daily_limit", ""),
+            _safe_int(r.get(today(kid)), 0, 0),
+            d.get("total_requests", "0"),
+            d.get("last_used", ""),
+            d.get("expires_at", ""),
+            d.get("created", ""),
+            d.get("notes", ""),
+        ])
     audit("keys.export_csv")
-    return Response(out.getvalue(), mimetype="text/csv",
-                    headers={"Content-Disposition": "attachment; filename=rdx_keys.csv"})
+    return Response(
+        out.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=rdx_keys.csv"},
+    )
 
 # =====================================================================
 #  SWAGGER DOCS
@@ -1424,6 +1735,7 @@ def api_export_csv():
 @app.route("/openapi.json")
 def openapi_spec():
     s = settings()
+    tg_clean = s["telegram"].lstrip("@")
     spec = {
         "openapi": "3.0.3",
         "info": {
@@ -1431,15 +1743,14 @@ def openapi_spec():
             "description": (
                 f"REST API for vehicle information and owner mobile lookup.\n\n"
                 f"**Brand:** {s['brand_name']}  \n"
-                f"**Telegram:** [{s['telegram']}](https://t.me/{s['telegram'].lstrip('@')})  \n"
+                f"**Telegram:** [{s['telegram']}](https://t.me/{tg_clean})  \n"
                 f"**Join:** {s['join_link']}\n\n"
                 f"### Authentication\n"
-                f"All `/info` requests require an API key. Pass it in the `X-API-Key` header:\n\n"
-                f"```\nX-API-Key: rdx_your_key_here\n```\n\n"
-                f"Get your key from the admin panel."
+                f"All `/info` requests require an API key in the `X-API-Key` header:\n\n"
+                f"```\nX-API-Key: rdx_your_key_here\n```"
             ),
-            "version": "4.0.0",
-            "contact": {"name": s["telegram"], "url": f"https://t.me/{s['telegram'].lstrip('@')}"},
+            "version": "4.6.0",
+            "contact": {"name": s["telegram"], "url": f"https://t.me/{tg_clean}"},
         },
         "servers": [{"url": "/", "description": "Current deployment"}],
         "tags": [
@@ -1455,12 +1766,20 @@ def openapi_spec():
                     "operationId": "getVehicleInfo",
                     "security": [{"ApiKeyAuth": []}],
                     "parameters": [
-                        {"name": "vehicle", "in": "query", "required": True,
-                         "description": "Vehicle registration number (e.g. DL9C0001)",
-                         "schema": {"type": "string", "example": "DL9C0001"}},
-                        {"name": "refresh", "in": "query", "required": False,
-                         "description": "Force cache bypass",
-                         "schema": {"type": "boolean", "default": False}},
+                        {
+                            "name": "vehicle",
+                            "in": "query",
+                            "required": True,
+                            "description": "Vehicle registration number (e.g. DL9C0001)",
+                            "schema": {"type": "string", "example": "DL9C0001"},
+                        },
+                        {
+                            "name": "refresh",
+                            "in": "query",
+                            "required": False,
+                            "description": "Force cache bypass",
+                            "schema": {"type": "boolean", "default": False},
+                        },
                     ],
                     "responses": {
                         "200": {"description": "Vehicle found",
@@ -1482,22 +1801,26 @@ def openapi_spec():
             },
             "/health": {
                 "get": {
-                    "tags": ["System"], "summary": "Health check",
-                    "description": "Basic liveness probe.", "operationId": "health",
+                    "tags": ["System"],
+                    "summary": "Health check",
+                    "description": "Basic liveness probe.",
+                    "operationId": "health",
                     "responses": {"200": {"description": "Healthy",
                         "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Health"}}}}},
                 }
             },
             "/status": {
                 "get": {
-                    "tags": ["System"], "summary": "Public status page (HTML)",
+                    "tags": ["System"],
+                    "summary": "Public status page (HTML)",
                     "description": "Human-readable status page.",
                     "responses": {"200": {"description": "Status HTML page"}},
                 }
             },
             "/status.json": {
                 "get": {
-                    "tags": ["System"], "summary": "Status data (JSON)",
+                    "tags": ["System"],
+                    "summary": "Status data (JSON)",
                     "description": "Uptime, live counts, latency percentiles, hourly chart.",
                     "operationId": "statusJson",
                     "responses": {"200": {"description": "Status data",
@@ -1507,8 +1830,12 @@ def openapi_spec():
         },
         "components": {
             "securitySchemes": {
-                "ApiKeyAuth": {"type": "apiKey", "in": "header", "name": "X-API-Key",
-                               "description": "API key obtained from admin panel (starts with `rdx_`)"}
+                "ApiKeyAuth": {
+                    "type": "apiKey",
+                    "in": "header",
+                    "name": "X-API-Key",
+                    "description": "API key obtained from admin panel (starts with `rdx_`)",
+                }
             },
             "schemas": {
                 "VehicleInfo": {
@@ -1518,8 +1845,7 @@ def openapi_spec():
                         "chassis": {"type": "string", "example": "MA3EWDE1S00XXXXXX"},
                         "chassis_last5": {"type": "string", "example": "XXXXX"},
                         "engine": {"type": "string", "example": "K12MN1234567"},
-                        "mobile": {"type": "string", "example": "9876543210",
-                                   "description": "Owner mobile — `\"Not Available\"` if not found"},
+                        "mobile": {"type": "string", "example": "9876543210"},
                         "mobile_found": {"type": "boolean", "example": True},
                         "manufacturer": {"type": "string", "example": "MARUTI SUZUKI INDIA LTD"},
                         "vehicle_model": {"type": "string", "example": "SWIFT VXI"},
@@ -1534,14 +1860,14 @@ def openapi_spec():
                         "brand": {"type": "string", "example": "RDX KING"},
                         "telegram": {"type": "string", "example": "@itzrdxking"},
                         "join": {"type": "string", "example": "RDXBIO2"},
-                    }
+                    },
                 },
                 "Error": {
                     "type": "object",
                     "properties": {
                         "error": {"type": "string", "example": "Invalid or missing API key"},
                         "hint": {"type": "string", "example": "Pass X-API-Key header"},
-                    }
+                    },
                 },
                 "Health": {
                     "type": "object",
@@ -1549,8 +1875,8 @@ def openapi_spec():
                         "status": {"type": "string", "example": "ok"},
                         "brand": {"type": "string", "example": "RDX KING"},
                         "redis": {"type": "boolean", "example": True},
-                        "time": {"type": "string", "example": "2026-12-12T10:30:00"},
-                    }
+                        "time": {"type": "string", "example": "2026-12-12T10:30:00+00:00"},
+                    },
                 },
                 "StatusData": {
                     "type": "object",
@@ -1571,7 +1897,7 @@ def openapi_spec():
                                 "hour": {"type": "string"}, "count": {"type": "integer"}}}},
                         "active_keys": {"type": "integer"},
                         "total_keys": {"type": "integer"},
-                    }
+                    },
                 },
             },
         },
@@ -1579,45 +1905,24 @@ def openapi_spec():
     return jsonify(spec)
 
 DOCS_HTML = r"""<!DOCTYPE html><html><head>
-<title>__BRAND__ — API Docs</title>
+<title>__BRAND__ — API Reference</title>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.9.0/swagger-ui.css">
 <style>
-:root{--bg:#0a0a0f;--panel:#0f0f19;--border:#1e293b;--text:#e2e8f0;
---accent:#f59e0b;--accent2:#ef4444}
-body{margin:0;font-family:'Inter',sans-serif;background:var(--bg);color:var(--text)}
-.header{background:var(--panel);border-bottom:1px solid var(--border);
-padding:16px 28px;display:flex;justify-content:space-between;align-items:center;
-position:sticky;top:0;z-index:100}
-.brand{font-family:'Orbitron',sans-serif;font-size:22px;font-weight:900;
-background:linear-gradient(135deg,var(--accent),var(--accent2),#8b5cf6);
--webkit-background-clip:text;-webkit-text-fill-color:transparent;letter-spacing:2px}
-.header-links{display:flex;gap:14px;font-size:13px;align-items:center}
-.header-links a{color:#94a3b8;text-decoration:none}
-.header-links a:hover{color:var(--accent)}
-#swagger-ui{max-width:1200px;margin:0 auto;padding:20px}
-.swagger-ui{filter:invert(1) hue-rotate(180deg)}
-.swagger-ui img{filter:invert(1) hue-rotate(180deg)}
-.swagger-ui .scheme-container,.swagger-ui .opblock-tag,
-.swagger-ui .info .title,.swagger-ui .info p,.swagger-ui .info a,
-.swagger-ui .info li,.swagger-ui .info h1,.swagger-ui .info h2,
-.swagger-ui .info h3,.swagger-ui .info h4,.swagger-ui .info h5,
-.swagger-ui .opblock-tag small,.swagger-ui .opblock-tag a,
-.swagger-ui .opblock .opblock-summary-description,
-.swagger-ui .response-col_status,.swagger-ui .response-col_links,
-.swagger-ui table thead tr td,.swagger-ui table thead tr th,
-.swagger-ui .parameters-col_description p,
-.swagger-ui .parameter__name,.swagger-ui .parameter__type,
-.swagger-ui .responses-inner h4,.swagger-ui .responses-inner h5,
-.swagger-ui .opblock-description-wrapper p,
-.swagger-ui .model-box,.swagger-ui .model,.swagger-ui .model-title,
-.swagger-ui section.models h4,.swagger-ui section.models .model-container,
-.swagger-ui .btn,.swagger-ui select,.swagger-ui input[type=text]{
-filter:invert(1) hue-rotate(180deg)}
+body{margin:0;font-family:'Plus Jakarta Sans',sans-serif;background:#f8fafc;color:#0f172a}
+.header{background:#ffffff;border-bottom:1px solid #e2e8f0;padding:15px 28px;
+display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:100}
+.brand{font-size:19px;font-weight:800;color:#0f172a;display:flex;align-items:center;gap:8px}
+.brand span{background:#eef2ff;color:#4f46e5;font-size:11px;padding:3px 8px;border-radius:6px}
+.header-links{display:flex;gap:10px;font-size:13px;align-items:center}
+.header-links a{color:#475569;text-decoration:none;font-weight:600;padding:7px 12px;border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0}
+.header-links a:hover{color:#4f46e5;background:#eef2ff;border-color:#c7d2fe}
+#swagger-ui{max-width:1160px;margin:20px auto;padding:20px;background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;box-shadow:0 4px 20px rgba(15,23,42,.03)}
 </style></head><body>
 <div class="header">
-  <div class="brand">👑 __BRAND__ — API Docs</div>
+  <div class="brand">👑 __BRAND__ <span>DOCS</span></div>
   <div class="header-links">
     <a href="/">🏠 Home</a>
     <a href="/status">📊 Status</a>
@@ -1662,21 +1967,26 @@ def docs_page():
 @app.route("/cron/daily")
 def cron_daily():
     secret = request.args.get("secret") or request.headers.get("X-Cron-Secret")
-    if secret != os.environ.get("CRON_SECRET"):
+    env_secret = os.environ.get("CRON_SECRET", "")
+    if not env_secret or secret != env_secret:
         return jsonify({"error": "Unauthorized"}), 401
     expired_count = 0
     for kid in r.hgetall("apikey_index").keys():
         d = r.hgetall(f"apikey:{kid}")
-        if not d: continue
+        if not d:
+            continue
         if is_expired(d) and d.get("active") == "1":
             r.hset(f"apikey:{kid}", "active", "0")
             expired_count += 1
-            tg_notify(f"⏰ Key expired: <code>{d.get('label')}</code>")
+            tg_notify(f"⏰ Key expired: <code>{d.get('label', kid)}</code>")
     record_uptime_beat(True)
     audit("cron.daily", f"expired={expired_count}")
     logger.info(f"Cron: {expired_count} keys auto-expired")
-    return jsonify({"ok": True, "expired": expired_count,
-                    "time": datetime.utcnow().isoformat()})
+    return jsonify({
+        "ok": True,
+        "expired": expired_count,
+        "time": _utc_now().isoformat(),
+    })
 
 # =====================================================================
 #  VERCEL ENTRY (auto-detects `app`)
