@@ -1,5 +1,5 @@
 # =====================================================================
-#  RDX KING — VAHAN API CONTROL PANEL  v5.0 COMPLETE LIGHT EDITION
+#  RDX KING — VAHAN API CONTROL PANEL  v5.1 COMPLETE LIGHT EDITION
 #  Telegram @itzrdxking | Join RDXBIO2
 # =====================================================================
 from flask import (Flask, request, jsonify, render_template_string,
@@ -111,6 +111,7 @@ DEFAULT_VEHICLEINFO_BEARER = (
 
 DEFAULT_SETTINGS = {
     "api_url":              "https://api-ct.vehicleinfo.app/gw/plt/bffctsvc/api/v1/garage/rc-search",
+    "backup_api_url":       "",
     "vi_bearer":            os.environ.get("VEHICLEINFO_BEARER", DEFAULT_VEHICLEINFO_BEARER),
     "vi_api_key":           os.environ.get("VEHICLEINFO_API_KEY", "c91f6a2e4b78d0c5a31b2f8d7e09c3fa"),
     "timeout":              "12",
@@ -328,7 +329,7 @@ def admin_required(f):
     return w
 
 # =====================================================================
-#  UPSTREAM VEHICLEINFO + VAHAN MOBILE SCRAPER
+#  UPSTREAM VEHICLEINFO + BACKUP + VAHAN MOBILE SCRAPER
 # =====================================================================
 def extract_vs(t):
     for p in [
@@ -347,7 +348,7 @@ def extract_mobile(t):
     return None
 
 def _vi_headers(s):
-    bearer = (s.get("vi_bearer") or "").strip()
+    bearer = (s.get("vi_bearer") or "").strip().strip('"').strip("'")
     if bearer and not bearer.lower().startswith("bearer "):
         bearer = "Bearer " + bearer
     return {
@@ -378,95 +379,107 @@ def _unwrap_vehicle_payload(payload):
     for key in ("data", "result", "response", "vehicleDetails", "rcDetails"):
         sub = payload.get(key)
         if isinstance(sub, dict) and sub:
-            # Handle nested data.data if present
             if isinstance(sub.get("data"), dict) and sub.get("data"):
                 return sub["data"]
             return sub
     return payload
 
+def _normalize_det(det):
+    ch = str(
+        det.get("chassis_number")
+        or det.get("chassisNumber")
+        or det.get("chassis")
+        or det.get("chasi_no")
+        or ""
+    ).strip()
+    last5 = ch[-5:] if (ch and ch.upper() not in ("N/A", "NULL", "NONE") and len(ch) >= 5) else ""
+    return last5, {
+        "chassis": ch or None,
+        "chassis_last5": last5 or None,
+        "engine": det.get("engine_number") or det.get("engineNumber") or det.get("engine"),
+        "upstream_mobile": det.get("mobile_number") or det.get("mobileNumber") or det.get("mobile"),
+        "manufacturer": det.get("maker_name") or det.get("manufacturer") or det.get("maker"),
+        "vehicle_model": det.get("maker_model") or det.get("model") or det.get("vehicle"),
+        "reg_date": det.get("registration_date") or det.get("regDate") or det.get("reg_date"),
+        "fuel_type": det.get("fuel_type") or det.get("fuelType"),
+        "cubic_capacity": det.get("cubic_capacity") or det.get("cubicCapacity") or det.get("cc"),
+        "owner_name": det.get("owner_name") or det.get("ownerName") or det.get("owner"),
+        "vehicle_class": det.get("vehicle_class") or det.get("vehicleClass") or det.get("vehicle_category"),
+        "rto_name": det.get("rto_name") or det.get("rtoName") or det.get("rto"),
+        "insurance_validity": det.get("insurance_validity") or det.get("insuranceUpto"),
+        "fitness_validity": det.get("fitness_validity") or det.get("fitnessUpto"),
+        "color": det.get("color"),
+        "norms_type": det.get("norms_type") or det.get("normsDesc"),
+        "status": det.get("status") or det.get("rc_status") or "ACTIVE",
+    }
+
+def _call_single_upstream(url, rc, s, timeout):
+    if "vehicleinfo.app" in url:
+        resp = requests.get(
+            url,
+            params={"registration_number": rc},
+            headers=_vi_headers(s),
+            timeout=timeout,
+            verify=False,
+        )
+    else:
+        target = url + rc if ("?" in url or url.endswith("=")) else f"{url}?vehicle={rc}"
+        resp = requests.get(
+            target,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=timeout,
+            verify=False,
+        )
+    return resp
+
 def fetch_vehicle_upstream(rc):
     """
+    Tries primary api_url, then optional backup_api_url.
     Returns (last5_chassis, normalized_dict, raw_dict, error_reason)
     """
     s = settings()
     retries = _safe_int(s["retries"], 2, 1, 5)
     timeout = _safe_int(s["timeout"], 12, 2, 30)
-    api_url = (s.get("api_url") or DEFAULT_SETTINGS["api_url"]).strip()
+    urls = []
+    primary = (s.get("api_url") or DEFAULT_SETTINGS["api_url"]).strip()
+    backup = (s.get("backup_api_url") or "").strip()
+    if primary:
+        urls.append(primary)
+    if backup and backup != primary:
+        urls.append(backup)
+
     last_err = "Vehicle not found"
 
-    for _ in range(retries):
-        try:
-            if "vehicleinfo.app" in api_url:
-                resp = requests.get(
-                    api_url,
-                    params={"registration_number": rc},
-                    headers=_vi_headers(s),
-                    timeout=timeout,
-                    verify=False,
-                )
-            else:
-                target = api_url + rc if ("?" in api_url or api_url.endswith("=")) else f"{api_url}?vehicle={rc}"
-                resp = requests.get(
-                    target,
-                    headers={"User-Agent": "Mozilla/5.0"},
-                    timeout=timeout,
-                    verify=False,
-                )
+    for url in urls:
+        for _ in range(retries):
+            try:
+                resp = _call_single_upstream(url, rc, s, timeout)
+                if resp.status_code == 401:
+                    last_err = "Upstream token expired (401) — paste fresh Bearer token in Admin Config"
+                    logger.warning(f"{url}: {last_err}")
+                    break
+                if resp.status_code != 200:
+                    last_err = f"Upstream HTTP {resp.status_code}"
+                    logger.warning(f"{url} status={resp.status_code}: {resp.text[:200]}")
+                    time.sleep(0.3)
+                    continue
 
-            if resp.status_code == 401:
-                last_err = "Upstream token expired (401) — update Bearer token in Config"
-                logger.warning(last_err)
-                break
-            if resp.status_code != 200:
-                last_err = f"Upstream HTTP {resp.status_code}"
-                logger.warning(f"upstream status={resp.status_code}: {resp.text[:200]}")
-                time.sleep(0.4)
-                continue
+                payload = resp.json()
+                det = _unwrap_vehicle_payload(payload)
+                if not isinstance(det, dict) or not det:
+                    last_err = "Empty vehicle payload from upstream"
+                    time.sleep(0.3)
+                    continue
 
-            payload = resp.json()
-            det = _unwrap_vehicle_payload(payload)
-            if not isinstance(det, dict) or not det:
-                last_err = "Empty vehicle payload from upstream"
-                time.sleep(0.4)
-                continue
+                last5, norm = _normalize_det(det)
+                if last5 or norm["owner_name"] or norm["vehicle_model"] or norm["engine"]:
+                    return last5, norm, det, None
 
-            ch = str(
-                det.get("chassis_number")
-                or det.get("chassisNumber")
-                or det.get("chassis")
-                or det.get("chasi_no")
-                or ""
-            ).strip()
-            last5 = ch[-5:] if (ch and ch.upper() not in ("N/A", "NULL", "NONE") and len(ch) >= 5) else ""
-
-            norm = {
-                "chassis": ch or None,
-                "chassis_last5": last5 or None,
-                "engine": det.get("engine_number") or det.get("engineNumber") or det.get("engine"),
-                "upstream_mobile": det.get("mobile_number") or det.get("mobileNumber") or det.get("mobile"),
-                "manufacturer": det.get("maker_name") or det.get("manufacturer") or det.get("maker"),
-                "vehicle_model": det.get("maker_model") or det.get("model") or det.get("vehicle"),
-                "reg_date": det.get("registration_date") or det.get("regDate") or det.get("reg_date"),
-                "fuel_type": det.get("fuel_type") or det.get("fuelType"),
-                "cubic_capacity": det.get("cubic_capacity") or det.get("cubicCapacity") or det.get("cc"),
-                "owner_name": det.get("owner_name") or det.get("ownerName") or det.get("owner"),
-                "vehicle_class": det.get("vehicle_class") or det.get("vehicleClass") or det.get("vehicle_category"),
-                "rto_name": det.get("rto_name") or det.get("rtoName") or det.get("rto"),
-                "insurance_validity": det.get("insurance_validity") or det.get("insuranceUpto"),
-                "fitness_validity": det.get("fitness_validity") or det.get("fitnessUpto"),
-                "color": det.get("color"),
-                "norms_type": det.get("norms_type") or det.get("normsDesc"),
-                "status": det.get("status") or det.get("rc_status") or "ACTIVE",
-            }
-            # Consider valid if we got chassis OR owner_name OR vehicle_model
-            if last5 or norm["owner_name"] or norm["vehicle_model"] or norm["engine"]:
-                return last5, norm, det, None
-
-            last_err = "Vehicle record not found in upstream response"
-        except Exception as e:
-            last_err = f"Upstream error: {str(e)[:120]}"
-            logger.error(f"upstream: {e}")
-            time.sleep(0.4)
+                last_err = "Vehicle record not found in upstream response"
+            except Exception as e:
+                last_err = f"Upstream error: {str(e)[:120]}"
+                logger.error(f"upstream ({url}): {e}")
+                time.sleep(0.3)
 
     return None, None, None, last_err
 
@@ -545,7 +558,8 @@ def info():
 
     last5, norm, raw_det, err_reason = fetch_vehicle_upstream(v)
     if not norm:
-        code = 502 if err_reason and "401" in err_reason else 404
+        is_auth_or_net = bool(err_reason and ("401" in err_reason or "Upstream error" in err_reason))
+        code = 502 if is_auth_or_net else 404
         return jsonify({
             "error": err_reason or "Vehicle not found",
             "reg_no": v,
@@ -673,21 +687,7 @@ def check_api_health():
         s = settings()
         start = time.time()
         api_url = (s.get("api_url") or DEFAULT_SETTINGS["api_url"]).strip()
-        if "vehicleinfo.app" in api_url:
-            resp = requests.get(
-                api_url,
-                params={"registration_number": "DL9C0001"},
-                headers=_vi_headers(s),
-                timeout=5,
-                verify=False,
-            )
-        else:
-            resp = requests.get(
-                api_url + "DL9C0001",
-                timeout=5,
-                headers={"User-Agent": "RDX-HealthCheck"},
-                verify=False,
-            )
+        resp = _call_single_upstream(api_url, "DL9C0001", s, 5)
         elapsed = round((time.time() - start) * 1000)
         ok = resp.status_code == 200
         result = {
@@ -757,7 +757,7 @@ transition:all .15s;display:inline-flex;align-items:center;justify-content:cente
 <h1>👑 {s['brand_name']}</h1>
 <p class="sub">High-speed Vehicle Chassis, Owner & Mobile Lookup Gateway</p>
 <div class="code-box">
-  <div><span>GET</span> /info?vehicle=DL9C0001</div>
+  <div><span>GET</span> /info?vehicle=UP74L9084</div>
   <div><span>Header:</span> X-API-Key: rdx_live_...</div>
 </div>
 <div class="links">
@@ -969,7 +969,7 @@ async function refresh() {
       txt.textContent = `All Systems Operational · ${d.api_health.latency_ms}ms`;
     } else {
       badge.className = 'status-badge down';
-      txt.textContent = 'Upstream Service Degraded';
+      txt.textContent = 'Upstream Token Expired or Degraded';
     }
     document.getElementById('live-grid').innerHTML = `
       <div class="card"><div class="lbl">⚡ Live Throughput</div>
@@ -1236,11 +1236,12 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
     <div class="panel-head">
       <div>
         <h2>⚙️ Gateway, Upstream Token & Rate-Limit Configuration</h2>
-        <div class="desc">Update VehicleInfo Bearer token, upstream URL, or rate limits live without restarting.</div>
+        <div class="desc">Update VehicleInfo Bearer token, backup URL, or rate limits live without restarting.</div>
       </div>
     </div>
     <div class="grid">
-      <div class="field"><label>Upstream Vehicle API URL</label><input id="c-api_url"></div>
+      <div class="field"><label>Primary Vehicle API URL</label><input id="c-api_url"></div>
+      <div class="field"><label>Backup Vehicle API URL (Optional Fallback)</label><input id="c-backup_api_url" placeholder="https://backup-api/info?vehicle="></div>
       <div class="field"><label>VehicleInfo X-API-Key</label><input id="c-vi_api_key"></div>
       <div class="field"><label>Request Timeout (sec)</label><input id="c-timeout" type="number" min="1"></div>
       <div class="field"><label>Max Retries</label><input id="c-retries" type="number" min="1"></div>
@@ -1251,7 +1252,7 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
         <select id="c-maintenance"><option value="0">OFF (Operational)</option><option value="1">ON (503 Maintenance)</option></select></div>
     </div>
     <div class="field" style="margin-top:14px">
-      <label>VehicleInfo Authorization Bearer Token (Update here if 401 expires)</label>
+      <label>VehicleInfo Authorization Bearer Token (Paste fresh eyJ... token here if 401 expires)</label>
       <input id="c-vi_bearer" placeholder="Bearer eyJhbGci...">
     </div>
     <h2 style="font-size:15px;margin:24px 0 12px;color:#334155">🍪 Parivahan / VAHAN Session Cookies (Optional Mobile Lookup)</h2>
@@ -1596,7 +1597,7 @@ async function loadConfig() {
 
 async function saveConfig() {
   const patch = {};
-  ['api_url','vi_api_key','vi_bearer','timeout','retries','rate_min','rate_5min',
+  ['api_url','backup_api_url','vi_api_key','vi_bearer','timeout','retries','rate_min','rate_5min',
    'default_key_days','cookie_jsessionid','cookie_serverid_175',
    'cookie_serverid_135','maintenance'].forEach(k => {
     const el = document.getElementById('c-' + k);
@@ -1909,7 +1910,7 @@ def openapi_spec():
                 f"All `/info` requests require an API key in the `X-API-Key` header:\n\n"
                 f"```\nX-API-Key: rdx_your_key_here\n```"
             ),
-            "version": "5.0.0",
+            "version": "5.1.0",
             "contact": {"name": s["telegram"], "url": f"https://t.me/{tg_clean}"},
         },
         "servers": [{"url": "/", "description": "Current deployment"}],
