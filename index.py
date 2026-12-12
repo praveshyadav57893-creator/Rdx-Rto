@@ -1,10 +1,11 @@
 # =====================================================================
-#  RDX KING — VAHAN API CONTROL PANEL  v4.6 BUG-FIXED LIGHT EDITION
+#  RDX KING — VAHAN API CONTROL PANEL  v4.7 COMPLETE LIGHT EDITION
 #  Telegram @itzrdxking | Join RDXBIO2
 # =====================================================================
 from flask import (Flask, request, jsonify, render_template_string,
                    session, redirect, url_for, Response)
 from flask_caching import Cache
+from markupsafe import Markup
 import requests, re, time, logging, os, secrets, hashlib, json, csv, io
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -657,7 +658,7 @@ def status_json():
     })
 
 # =====================================================================
-#  LOGIN
+#  LOGIN (SAFE HTML BANNER + TRIMMED ENV CHECK)
 # =====================================================================
 LOGIN_HTML = """
 <!DOCTYPE html><html><head><title>RDX KING — Admin Sign In</title>
@@ -687,7 +688,7 @@ border-radius:10px;font-size:13px;font-weight:600;margin-bottom:18px;text-align:
 .foot a{color:#4f46e5;text-decoration:none;font-weight:700}
 </style></head><body><div class="card">
 <div class="badge-top">🔐 SECURE GATEWAY</div>
-<div class="logo">👑 RDX KING</div><div class="sub">Sign in to manage API keys & routing</div>{{ERR}}
+<div class="logo">👑 RDX KING</div><div class="sub">Sign in to manage API keys & routing</div>{{ERR | safe}}
 <form method="POST">
 <label>Admin Username</label><input name="username" placeholder="Enter username" required>
 <label>Password</label><input name="password" type="password" placeholder="••••••••" required>
@@ -699,19 +700,24 @@ border-radius:10px;font-size:13px;font-weight:600;margin-bottom:18px;text-align:
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
     if request.method == "POST":
-        env_user = os.environ.get("ADMIN_USERNAME", "")
-        env_pass = os.environ.get("ADMIN_PASSWORD", "")
-        form_user = request.form.get("username", "")
-        form_pass = request.form.get("password", "")
-        if env_user and env_pass and form_user == env_user and form_pass == env_pass:
+        env_user = os.environ.get("ADMIN_USERNAME", "").strip()
+        env_pass = os.environ.get("ADMIN_PASSWORD", "").strip()
+        form_user = (request.form.get("username") or "").strip()
+        form_pass = (request.form.get("password") or "").strip()
+        if not env_user or not env_pass:
+            return render_template_string(
+                LOGIN_HTML,
+                ERR=Markup('<div class="err">⚠️ Set ADMIN_USERNAME & ADMIN_PASSWORD in Render Env</div>'),
+            )
+        if form_user == env_user and form_pass == env_pass:
             session["admin"] = True
             audit("admin.login", request.remote_addr or "")
             return redirect(url_for("admin_dashboard"))
         return render_template_string(
             LOGIN_HTML,
-            ERR='<div class="err">❌ Invalid username or password</div>',
+            ERR=Markup('<div class="err">❌ Invalid username or password</div>'),
         )
-    return render_template_string(LOGIN_HTML, ERR="")
+    return render_template_string(LOGIN_HTML, ERR=Markup(""))
 
 @app.route("/admin/logout")
 def admin_logout():
@@ -1749,7 +1755,7 @@ def openapi_spec():
                 f"All `/info` requests require an API key in the `X-API-Key` header:\n\n"
                 f"```\nX-API-Key: rdx_your_key_here\n```"
             ),
-            "version": "4.6.0",
+            "version": "4.7.0",
             "contact": {"name": s["telegram"], "url": f"https://t.me/{tg_clean}"},
         },
         "servers": [{"url": "/", "description": "Current deployment"}],
