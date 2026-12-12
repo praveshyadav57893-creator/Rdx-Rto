@@ -1,5 +1,5 @@
 # =====================================================================
-#  RDX KING — VAHAN API CONTROL PANEL  v4.7 COMPLETE LIGHT EDITION
+#  RDX KING — VAHAN API CONTROL PANEL  v4.8 COMPLETE LIGHT EDITION
 #  Telegram @itzrdxking | Join RDXBIO2
 # =====================================================================
 from flask import (Flask, request, jsonify, render_template_string,
@@ -18,19 +18,28 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # =====================================================================
-#  REDIS
+#  REDIS (SAFE URL + GRACEFUL FALLBACK)
 # =====================================================================
-REDIS_URL = os.environ.get("UPSTASH_REDIS_URL")
+REDIS_URL = (os.environ.get("UPSTASH_REDIS_URL") or "").strip().strip('"').strip("'")
+r = None
+
 if REDIS_URL:
-    import redis as _redis
-    r = _redis.from_url(
-        REDIS_URL,
-        decode_responses=True,
-        socket_timeout=5,
-        socket_connect_timeout=5,
-    )
-    logger.info("Redis connected")
-else:
+    try:
+        import redis as _redis
+        _client = _redis.from_url(
+            REDIS_URL,
+            decode_responses=True,
+            socket_timeout=5,
+            socket_connect_timeout=5,
+        )
+        _client.ping()
+        r = _client
+        logger.info("Redis connected")
+    except Exception as e:
+        logger.warning(f"Redis connection failed ({e}), falling back to in-memory store")
+        r = None
+
+if r is None:
     _mem = defaultdict(dict)
     class _MemRedis:
         def get(self, k): return _mem[k].get("v")
@@ -67,7 +76,7 @@ else:
         def llen(self, n):
             return len(_mem.get(n, {}).get("v", []))
     r = _MemRedis()
-    logger.warning("Using in-memory Redis (NOT for Vercel prod)")
+    logger.warning("Using in-memory Redis (NOT for Render/Vercel prod persistence)")
 
 cache = Cache(app, config={'CACHE_TYPE': 'SimpleCache', 'CACHE_DEFAULT_TIMEOUT': 3600})
 
@@ -1755,7 +1764,7 @@ def openapi_spec():
                 f"All `/info` requests require an API key in the `X-API-Key` header:\n\n"
                 f"```\nX-API-Key: rdx_your_key_here\n```"
             ),
-            "version": "4.7.0",
+            "version": "4.8.0",
             "contact": {"name": s["telegram"], "url": f"https://t.me/{tg_clean}"},
         },
         "servers": [{"url": "/", "description": "Current deployment"}],
@@ -1995,7 +2004,7 @@ def cron_daily():
     })
 
 # =====================================================================
-#  VERCEL ENTRY (auto-detects `app`)
+#  VERCEL / GUNICORN ENTRY
 # =====================================================================
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=True)
