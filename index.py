@@ -1,15 +1,17 @@
 # =====================================================================
-#  RDX KING — VAHAN API CONTROL PANEL  v4.8 COMPLETE LIGHT EDITION
+#  RDX KING — VAHAN API CONTROL PANEL  v5.0 COMPLETE LIGHT EDITION
 #  Telegram @itzrdxking | Join RDXBIO2
 # =====================================================================
 from flask import (Flask, request, jsonify, render_template_string,
                    session, redirect, url_for, Response)
 from flask_caching import Cache
 from markupsafe import Markup
-import requests, re, time, logging, os, secrets, hashlib, json, csv, io
+import requests, re, time, logging, os, secrets, hashlib, json, csv, io, urllib3
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from collections import defaultdict
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 app = Flask(__name__)
 app.config['JSON_AS_ASCII'] = False
@@ -95,31 +97,43 @@ def _utc_now():
     return datetime.now(timezone.utc)
 
 # =====================================================================
-#  SETTINGS
+#  SETTINGS & UPSTREAM VEHICLEINFO CONFIG
 # =====================================================================
+DEFAULT_VEHICLEINFO_BEARER = (
+    "Bearer eyJhbGciOiJFUzI1NiIsImtpZCI6IjI2YjM0NDgwLWQ5ZDEtNDQ4NS1iYzczLTRiN2IxOGJiOWUyNCIsInR5cCI6IkpXVCJ9."
+    "eyJhdWQiOltdLCJjbGllbnRfaWQiOiJjbGllbnRfWXVGVmVodWdxV2tOTkJLOTNIZ1Q0dyIsImV4cCI6MTc4OTkyMTIxNiwiZXh0Ijp7"
+    "Imdyb3VwX2lkIjoiNThhNGQ5MzEtMTZhZi00MGY5LWI0ZmYtOGExNDU4YzA2ZjNkIiwic2Vzc2lvbl9pZCI6ImEyNWVhMWMxLTBiZTMt"
+    "NDY2NS05MjIyLWMyOWNlZjM5M2Y5NiIsInVzZXJfdHlwZSI6IkVYVEVSTkFMIn0sImlhdCI6MTc4ODcxMTYxNSwiaXNzIjoiaHR0cHM6"
+    "Ly9hdXRoLmNhcnMyNC5jb20vIiwianRpIjoiMDNlNDNhMzItOGU3Yy00ODRhLTlmYzktYTc1MjBlNmM1YjIyIiwibmJmIjoxNzg4NzEx"
+    "NjE1LCJzY3AiOlsib2ZmbGluZV9hY2Nlc3MiXSwic3ViIjoiNmY0YWQ5ZjktOGRiMy00NGVlLWFhNDUtZjJlM2Q1YTYxNmQxIn0."
+    "p96b8srL3ybB0lMC-B9HN-0lpsFr4q5kGgOTLbXpoK26wDwbOp4EY-b0SpcZdyJn8ysIqb5CbTzFQEY2Z4fE5g"
+)
+
 DEFAULT_SETTINGS = {
-    "api_url":             "https://chass-id-info.princewebz.workers.dev/info?vehicle=",
-    "timeout":             "8",
-    "retries":             "2",
-    "rate_min":            "20",
-    "rate_5min":           "30",
-    "block_hours":         "24",
-    "cookie_jsessionid":   "",
-    "cookie_serverid_175": "",
-    "cookie_serverid_135": "",
-    "site_title":          "RDX KING API",
-    "brand_name":          "RDX KING",
-    "telegram":            "@itzrdxking",
-    "join_link":           "RDXBIO2",
-    "maintenance":         "0",
-    "default_key_days":    "30",
+    "api_url":              "https://api-ct.vehicleinfo.app/gw/plt/bffctsvc/api/v1/garage/rc-search",
+    "vi_bearer":            os.environ.get("VEHICLEINFO_BEARER", DEFAULT_VEHICLEINFO_BEARER),
+    "vi_api_key":           os.environ.get("VEHICLEINFO_API_KEY", "c91f6a2e4b78d0c5a31b2f8d7e09c3fa"),
+    "timeout":              "12",
+    "retries":              "2",
+    "rate_min":             "20",
+    "rate_5min":            "30",
+    "block_hours":          "24",
+    "cookie_jsessionid":    "",
+    "cookie_serverid_175":  "",
+    "cookie_serverid_135":  "",
+    "site_title":           "RDX KING API",
+    "brand_name":           "RDX KING",
+    "telegram":             "@itzrdxking",
+    "join_link":            "RDXBIO2",
+    "maintenance":          "0",
+    "default_key_days":     "30",
 }
 
 def settings():
     s = dict(DEFAULT_SETTINGS)
     for k in DEFAULT_SETTINGS:
         v = r.hget("config", k)
-        if v is not None:
+        if v is not None and v != "":
             s[k] = v
     return s
 
@@ -314,7 +328,7 @@ def admin_required(f):
     return w
 
 # =====================================================================
-#  SCRAPING
+#  UPSTREAM VEHICLEINFO + VAHAN MOBILE SCRAPER
 # =====================================================================
 def extract_vs(t):
     for p in [
@@ -332,34 +346,135 @@ def extract_mobile(t):
             return m
     return None
 
-def fetch_chassis(rc):
+def _vi_headers(s):
+    bearer = (s.get("vi_bearer") or "").strip()
+    if bearer and not bearer.lower().startswith("bearer "):
+        bearer = "Bearer " + bearer
+    return {
+        "User-Agent": "okhttp/4.12.0",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Encoding": "gzip",
+        "authorization": bearer,
+        "x-user-city-id": "777",
+        "super_app_source": "vehicleinfo_consumerapp",
+        "x-api-key": (s.get("vi_api_key") or "c91f6a2e4b78d0c5a31b2f8d7e09c3fa").strip(),
+        "x_app_instance_id": "547247478ea8e416185d98fbeb629954",
+        "x-device-id": "547247478ea8e416185d98fbeb629954",
+        "x-tenant-id": "VI_INDIA",
+        "userid": "6f4ad9f9-8db3-44ee-aa45-f2e3d5a616d1",
+        "x_experiment_id": "252935e1-2b91-4b74-9734-9a40037cd09f",
+        "clientid": "vehicleinfo_consumerapp",
+        "appversion": "323",
+        "osname": "android",
+        "useragent": "vehicleinfo_consumerapp/323",
+        "source": "MobileApp",
+        "x_country": "IN",
+        "x-tenant-slug": "vehicleinfo",
+    }
+
+def _unwrap_vehicle_payload(payload):
+    if not isinstance(payload, dict):
+        return {}
+    for key in ("data", "result", "response", "vehicleDetails", "rcDetails"):
+        sub = payload.get(key)
+        if isinstance(sub, dict) and sub:
+            # Handle nested data.data if present
+            if isinstance(sub.get("data"), dict) and sub.get("data"):
+                return sub["data"]
+            return sub
+    return payload
+
+def fetch_vehicle_upstream(rc):
+    """
+    Returns (last5_chassis, normalized_dict, raw_dict, error_reason)
+    """
     s = settings()
     retries = _safe_int(s["retries"], 2, 1, 5)
-    timeout = _safe_int(s["timeout"], 8, 2, 30)
-    api_url = s["api_url"]
+    timeout = _safe_int(s["timeout"], 12, 2, 30)
+    api_url = (s.get("api_url") or DEFAULT_SETTINGS["api_url"]).strip()
+    last_err = "Vehicle not found"
+
     for _ in range(retries):
         try:
-            resp = requests.get(
-                api_url + rc,
-                timeout=timeout,
-                headers={"User-Agent": "Mozilla/5.0"},
-            )
-            d = resp.json()
-            if d.get("statusCode") != 200:
+            if "vehicleinfo.app" in api_url:
+                resp = requests.get(
+                    api_url,
+                    params={"registration_number": rc},
+                    headers=_vi_headers(s),
+                    timeout=timeout,
+                    verify=False,
+                )
+            else:
+                target = api_url + rc if ("?" in api_url or api_url.endswith("=")) else f"{api_url}?vehicle={rc}"
+                resp = requests.get(
+                    target,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=timeout,
+                    verify=False,
+                )
+
+            if resp.status_code == 401:
+                last_err = "Upstream token expired (401) — update Bearer token in Config"
+                logger.warning(last_err)
+                break
+            if resp.status_code != 200:
+                last_err = f"Upstream HTTP {resp.status_code}"
+                logger.warning(f"upstream status={resp.status_code}: {resp.text[:200]}")
+                time.sleep(0.4)
                 continue
-            det = d.get("response") or {}
-            ch = str(det.get("chassis") or "").strip()
-            if not ch or ch.upper() == "N/A":
+
+            payload = resp.json()
+            det = _unwrap_vehicle_payload(payload)
+            if not isinstance(det, dict) or not det:
+                last_err = "Empty vehicle payload from upstream"
+                time.sleep(0.4)
                 continue
-            return ch[-5:], det
+
+            ch = str(
+                det.get("chassis_number")
+                or det.get("chassisNumber")
+                or det.get("chassis")
+                or det.get("chasi_no")
+                or ""
+            ).strip()
+            last5 = ch[-5:] if (ch and ch.upper() not in ("N/A", "NULL", "NONE") and len(ch) >= 5) else ""
+
+            norm = {
+                "chassis": ch or None,
+                "chassis_last5": last5 or None,
+                "engine": det.get("engine_number") or det.get("engineNumber") or det.get("engine"),
+                "upstream_mobile": det.get("mobile_number") or det.get("mobileNumber") or det.get("mobile"),
+                "manufacturer": det.get("maker_name") or det.get("manufacturer") or det.get("maker"),
+                "vehicle_model": det.get("maker_model") or det.get("model") or det.get("vehicle"),
+                "reg_date": det.get("registration_date") or det.get("regDate") or det.get("reg_date"),
+                "fuel_type": det.get("fuel_type") or det.get("fuelType"),
+                "cubic_capacity": det.get("cubic_capacity") or det.get("cubicCapacity") or det.get("cc"),
+                "owner_name": det.get("owner_name") or det.get("ownerName") or det.get("owner"),
+                "vehicle_class": det.get("vehicle_class") or det.get("vehicleClass") or det.get("vehicle_category"),
+                "rto_name": det.get("rto_name") or det.get("rtoName") or det.get("rto"),
+                "insurance_validity": det.get("insurance_validity") or det.get("insuranceUpto"),
+                "fitness_validity": det.get("fitness_validity") or det.get("fitnessUpto"),
+                "color": det.get("color"),
+                "norms_type": det.get("norms_type") or det.get("normsDesc"),
+                "status": det.get("status") or det.get("rc_status") or "ACTIVE",
+            }
+            # Consider valid if we got chassis OR owner_name OR vehicle_model
+            if last5 or norm["owner_name"] or norm["vehicle_model"] or norm["engine"]:
+                return last5, norm, det, None
+
+            last_err = "Vehicle record not found in upstream response"
         except Exception as e:
-            logger.error(f"chassis: {e}")
-            time.sleep(0.5)
-    return None, None
+            last_err = f"Upstream error: {str(e)[:120]}"
+            logger.error(f"upstream: {e}")
+            time.sleep(0.4)
+
+    return None, None, None, last_err
 
 def fetch_mobile(rc, last5):
+    if not last5:
+        return None
     s = settings()
-    timeout = _safe_int(s["timeout"], 8, 2, 30)
+    timeout = _safe_int(s["timeout"], 10, 2, 30)
     try:
         ses = requests.Session()
         for name, val in [
@@ -428,32 +543,44 @@ def info():
         out["join"] = s["join_link"]
         return jsonify(out)
 
-    last5, det = fetch_chassis(v)
-    if not last5 or not isinstance(det, dict):
+    last5, norm, raw_det, err_reason = fetch_vehicle_upstream(v)
+    if not norm:
+        code = 502 if err_reason and "401" in err_reason else 404
         return jsonify({
-            "error": "Vehicle not found",
+            "error": err_reason or "Vehicle not found",
             "reg_no": v,
             "brand": s["brand_name"],
             "telegram": s["telegram"],
             "response_time": round(time.time() - start, 2),
-        }), 404
+        }), code
 
-    mob = fetch_mobile(v, last5)
+    vahan_mob = fetch_mobile(v, last5) if last5 else None
+    up_mob = norm.get("upstream_mobile")
+    if up_mob and str(up_mob).strip().lower() in ("none", "null", "n/a", "not available", ""):
+        up_mob = None
+    mob = vahan_mob or up_mob
+
     out = {
         "reg_no": v,
-        "chassis": det.get("chassis"),
+        "chassis": norm.get("chassis"),
         "chassis_last5": last5,
-        "engine": det.get("engine"),
+        "engine": norm.get("engine"),
         "mobile": mob or "Not Available",
         "mobile_found": bool(mob),
-        "manufacturer": det.get("manufacturer"),
-        "vehicle_model": det.get("vehicle"),
-        "reg_date": det.get("regDate"),
-        "fuel_type": det.get("fuelType"),
-        "cubic_capacity": det.get("cubicCapacity"),
-        "owner_name": det.get("owner"),
-        "vehicle_class": det.get("vehicleClass"),
-        "status": det.get("status"),
+        "manufacturer": norm.get("manufacturer"),
+        "vehicle_model": norm.get("vehicle_model"),
+        "reg_date": norm.get("reg_date"),
+        "fuel_type": norm.get("fuel_type"),
+        "cubic_capacity": norm.get("cubic_capacity"),
+        "owner_name": norm.get("owner_name"),
+        "vehicle_class": norm.get("vehicle_class"),
+        "rto_name": norm.get("rto_name"),
+        "insurance_validity": norm.get("insurance_validity"),
+        "fitness_validity": norm.get("fitness_validity"),
+        "color": norm.get("color"),
+        "norms_type": norm.get("norms_type"),
+        "status": norm.get("status"),
+        "raw": raw_det,
         "response_time": round(time.time() - start, 2),
         "cached": False,
         "brand": s["brand_name"],
@@ -545,16 +672,28 @@ def check_api_health():
     try:
         s = settings()
         start = time.time()
-        resp = requests.get(
-            s["api_url"] + "DL9C0001",
-            timeout=4,
-            headers={"User-Agent": "RDX-HealthCheck"},
-        )
+        api_url = (s.get("api_url") or DEFAULT_SETTINGS["api_url"]).strip()
+        if "vehicleinfo.app" in api_url:
+            resp = requests.get(
+                api_url,
+                params={"registration_number": "DL9C0001"},
+                headers=_vi_headers(s),
+                timeout=5,
+                verify=False,
+            )
+        else:
+            resp = requests.get(
+                api_url + "DL9C0001",
+                timeout=5,
+                headers={"User-Agent": "RDX-HealthCheck"},
+                verify=False,
+            )
         elapsed = round((time.time() - start) * 1000)
         ok = resp.status_code == 200
         result = {
             "ok": ok,
             "latency_ms": elapsed,
+            "status_code": resp.status_code,
             "checked_at": _utc_now().isoformat(),
         }
     except Exception as e:
@@ -667,7 +806,7 @@ def status_json():
     })
 
 # =====================================================================
-#  LOGIN (SAFE HTML BANNER + TRIMMED ENV CHECK)
+#  LOGIN
 # =====================================================================
 LOGIN_HTML = """
 <!DOCTYPE html><html><head><title>RDX KING — Admin Sign In</title>
@@ -1096,22 +1235,26 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
   <div class="panel" id="p-config">
     <div class="panel-head">
       <div>
-        <h2>⚙️ Gateway & Rate-Limit Configuration</h2>
-        <div class="desc">Live runtime settings — applies immediately without server restart.</div>
+        <h2>⚙️ Gateway, Upstream Token & Rate-Limit Configuration</h2>
+        <div class="desc">Update VehicleInfo Bearer token, upstream URL, or rate limits live without restarting.</div>
       </div>
     </div>
     <div class="grid">
       <div class="field"><label>Upstream Vehicle API URL</label><input id="c-api_url"></div>
+      <div class="field"><label>VehicleInfo X-API-Key</label><input id="c-vi_api_key"></div>
       <div class="field"><label>Request Timeout (sec)</label><input id="c-timeout" type="number" min="1"></div>
       <div class="field"><label>Max Retries</label><input id="c-retries" type="number" min="1"></div>
       <div class="field"><label>Per-Minute Rate Limit</label><input id="c-rate_min" type="number" min="1"></div>
       <div class="field"><label>5-Minute Burst Limit</label><input id="c-rate_5min" type="number" min="1"></div>
-      <div class="field"><label>Block Duration (Hours)</label><input id="c-block_hours" type="number" min="1"></div>
       <div class="field"><label>Default Key Expiry (Days)</label><input id="c-default_key_days" type="number" min="0"></div>
       <div class="field"><label>Maintenance Mode</label>
         <select id="c-maintenance"><option value="0">OFF (Operational)</option><option value="1">ON (503 Maintenance)</option></select></div>
     </div>
-    <h2 style="font-size:15px;margin:24px 0 12px;color:#334155">🍪 Parivahan / VAHAN Session Cookies</h2>
+    <div class="field" style="margin-top:14px">
+      <label>VehicleInfo Authorization Bearer Token (Update here if 401 expires)</label>
+      <input id="c-vi_bearer" placeholder="Bearer eyJhbGci...">
+    </div>
+    <h2 style="font-size:15px;margin:24px 0 12px;color:#334155">🍪 Parivahan / VAHAN Session Cookies (Optional Mobile Lookup)</h2>
     <div class="grid">
       <div class="field"><label>JSESSIONID</label><input id="c-cookie_jsessionid" placeholder="Paste JSESSIONID"></div>
       <div class="field"><label>SERVERID_175</label><input id="c-cookie_serverid_175" placeholder="Paste SERVERID_175"></div>
@@ -1148,7 +1291,7 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
     </div>
     <div class="grid">
       <div class="field"><label>X-API-Key</label><input id="t-key" placeholder="rdx_..."></div>
-      <div class="field"><label>Registration Number</label><input id="t-vehicle" value="DL9C0001"></div>
+      <div class="field"><label>Registration Number</label><input id="t-vehicle" value="UP74L9084"></div>
     </div>
     <div class="row"><button class="btn btn-success" onclick="testApi()">🚀 Execute Request</button></div>
     <pre id="t-json" style="background:#f8fafc;border:1px solid #cbd5e1;
@@ -1246,6 +1389,8 @@ function renderKeyBanner(title, rawKey) {
       <code style="background:#fff;padding:8px 12px;border-radius:8px;border:1px solid #a7f3d0;font-size:13px">${esc(rawKey)}</code>
       <button type="button" class="btn btn-success btn-sm" data-key="${esc(rawKey)}" onclick="copyKeyFromBtn(this)">📋 Copy Key</button>
     </div></div>`;
+  const tKey = document.getElementById('t-key');
+  if (tKey && !tKey.value) tKey.value = rawKey;
 }
 
 function switchTab(id, el) {
@@ -1451,7 +1596,7 @@ async function loadConfig() {
 
 async function saveConfig() {
   const patch = {};
-  ['api_url','timeout','retries','rate_min','rate_5min','block_hours',
+  ['api_url','vi_api_key','vi_bearer','timeout','retries','rate_min','rate_5min',
    'default_key_days','cookie_jsessionid','cookie_serverid_175',
    'cookie_serverid_135','maintenance'].forEach(k => {
     const el = document.getElementById('c-' + k);
@@ -1488,7 +1633,7 @@ async function testApi() {
   document.getElementById('t-json').textContent = '// Fetching response...';
   const start = Date.now();
   try {
-    const res = await fetch('/info?vehicle=' + encodeURIComponent(veh), {
+    const res = await fetch('/info?vehicle=' + encodeURIComponent(veh) + '&refresh=1', {
       headers: {'X-API-Key': key}
     });
     const d = await res.json();
@@ -1764,7 +1909,7 @@ def openapi_spec():
                 f"All `/info` requests require an API key in the `X-API-Key` header:\n\n"
                 f"```\nX-API-Key: rdx_your_key_here\n```"
             ),
-            "version": "4.8.0",
+            "version": "5.0.0",
             "contact": {"name": s["telegram"], "url": f"https://t.me/{tg_clean}"},
         },
         "servers": [{"url": "/", "description": "Current deployment"}],
@@ -1785,8 +1930,8 @@ def openapi_spec():
                             "name": "vehicle",
                             "in": "query",
                             "required": True,
-                            "description": "Vehicle registration number (e.g. DL9C0001)",
-                            "schema": {"type": "string", "example": "DL9C0001"},
+                            "description": "Vehicle registration number (e.g. UP74L9084)",
+                            "schema": {"type": "string", "example": "UP74L9084"},
                         },
                         {
                             "name": "refresh",
@@ -1808,6 +1953,8 @@ def openapi_spec():
                         "404": {"description": "Vehicle not found",
                             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
                         "429": {"description": "Rate limit exceeded",
+                            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+                        "502": {"description": "Upstream token expired or unreachable",
                             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
                         "503": {"description": "Maintenance mode",
                             "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
@@ -1856,7 +2003,7 @@ def openapi_spec():
                 "VehicleInfo": {
                     "type": "object",
                     "properties": {
-                        "reg_no": {"type": "string", "example": "DL9C0001"},
+                        "reg_no": {"type": "string", "example": "UP74L9084"},
                         "chassis": {"type": "string", "example": "MA3EWDE1S00XXXXXX"},
                         "chassis_last5": {"type": "string", "example": "XXXXX"},
                         "engine": {"type": "string", "example": "K12MN1234567"},
@@ -1869,8 +2016,9 @@ def openapi_spec():
                         "cubic_capacity": {"type": "string", "example": "1197"},
                         "owner_name": {"type": "string", "example": "RAHUL SHARMA"},
                         "vehicle_class": {"type": "string", "example": "MOTOR CAR"},
+                        "rto_name": {"type": "string", "example": "KANNAUJ ARTO"},
                         "status": {"type": "string", "example": "ACTIVE"},
-                        "response_time": {"type": "number", "example": 4.23},
+                        "response_time": {"type": "number", "example": 1.42},
                         "cached": {"type": "boolean", "example": False},
                         "brand": {"type": "string", "example": "RDX KING"},
                         "telegram": {"type": "string", "example": "@itzrdxking"},
