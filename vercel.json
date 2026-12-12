@@ -1,8 +1,5 @@
 {
-  "version": 2,
-  "rewrites": [{ "source": "/(.*)", "destination": "/index" }],
-  "functions": { "index.py": { "maxDuration": 10, "memory": 512 } },
-  "crons": [
-    { "path": "/cron/daily", "schedule": "0 2 * * *" }
+  "rewrites": [
+    { "source": "/(.*)", "destination": "/index.py" }
   ]
 }
