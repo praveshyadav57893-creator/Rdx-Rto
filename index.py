@@ -1,5 +1,5 @@
 # =====================================================================
-#  RDX KING — VAHAN API CONTROL PANEL  v5.2 COMPLETE LIGHT EDITION
+#  RDX KING — VAHAN API CONTROL PANEL  v5.3 CUSTOM KEY EDITION
 #  Telegram @itzrdxking | Join RDXBIO2
 # =====================================================================
 from flask import (Flask, request, jsonify, render_template_string,
@@ -185,15 +185,37 @@ def tg_notify(text: str):
         logger.warning(f"tg: {e}")
 
 # =====================================================================
-#  API KEY HELPERS
+#  API KEY HELPERS (AUTO + CUSTOM KEY SUPPORT)
 # =====================================================================
 def _hash(key):
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 PLAN_LIMITS = {"free": 100, "basic": 1000, "pro": 10000, "unlimited": 999999}
 
-def create_key(label, plan="free", limit=100, notes="", days=None):
-    raw = "rdx_" + secrets.token_urlsafe(24)
+def lookup_key(raw):
+    if not raw or not isinstance(raw, str):
+        return None
+    h = _hash(raw.strip())
+    for kid in r.hgetall("apikey_index").keys():
+        d = r.hgetall(f"apikey:{kid}")
+        if d and d.get("hash") == h:
+            return kid, d
+    return None
+
+def create_key(label, plan="free", limit=100, notes="", days=None, custom_key=None):
+    raw_custom = (custom_key or "").strip()
+    if raw_custom:
+        if len(raw_custom) < 4 or len(raw_custom) > 120:
+            raise ValueError("Custom key must be 4 to 120 characters long")
+        if re.search(r'\s', raw_custom):
+            raise ValueError("Custom key cannot contain spaces")
+        raw = raw_custom
+    else:
+        raw = "rdx_" + secrets.token_urlsafe(24)
+
+    if lookup_key(raw):
+        raise ValueError("This API key already exists — choose a different key")
+
     kid = secrets.token_hex(8)
     if days is None:
         days = _safe_int(settings().get("default_key_days", 30), 30, 0, 36500)
@@ -209,29 +231,21 @@ def create_key(label, plan="free", limit=100, notes="", days=None):
         "daily_limit": str(limit),
         "active": "1",
         "notes": notes,
+        "custom": "1" if raw_custom else "0",
         "created": now_dt.isoformat(),
         "expires_at": expires,
         "last_used": "",
         "total_requests": "0",
     })
     r.hset("apikey_index", kid, label)
-    audit("key.create", f"{label} plan={plan} days={days}")
+    audit("key.create", f"{label} plan={plan} days={days} custom={bool(raw_custom)}")
     tg_notify(
         f"🔑 <b>New API Key</b>\nLabel: <code>{label}</code>\n"
+        f"Type: {'Custom' if raw_custom else 'Auto'}\n"
         f"Plan: {plan}\nLimit: {limit}/day\n"
         f"Expires: {expires[:10] if expires else 'never'}"
     )
     return raw, kid
-
-def lookup_key(raw):
-    if not raw or not isinstance(raw, str):
-        return None
-    h = _hash(raw.strip())
-    for kid in r.hgetall("apikey_index").keys():
-        d = r.hgetall(f"apikey:{kid}")
-        if d and d.get("hash") == h:
-            return kid, d
-    return None
 
 def is_expired(d):
     exp = (d or {}).get("expires_at", "")
@@ -266,7 +280,7 @@ def require_api_key(f):
         if not found:
             return jsonify({
                 "error": "Invalid or missing API key",
-                "hint": "Pass X-API-Key header",
+                "hint": "Pass X-API-Key header or api_key query param",
                 "brand": s["brand_name"],
                 "telegram": s["telegram"],
             }), 401
@@ -1024,7 +1038,7 @@ setInterval(refresh, 30000);
 """
 
 # =====================================================================
-#  DASHBOARD HTML
+#  DASHBOARD HTML (WITH CUSTOM API KEY INPUT)
 # =====================================================================
 DASHBOARD_HTML = r"""
 <!DOCTYPE html><html><head><title>RDX KING — API Control Panel</title>
@@ -1102,7 +1116,7 @@ td{padding:12px 12px;border-bottom:1px solid #f1f5f9;vertical-align:middle}
 tr:last-child td{border-bottom:0}
 tr:hover td{background:#f8fafc}
 .k-id{font-family:'JetBrains Mono',monospace;font-size:11px;color:#64748b}
-.k-label{font-weight:700;color:#0f172a}
+.k-label{font-weight:700;color:#0f172a;display:flex;align-items:center;gap:6px}
 
 .badge{padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;
 text-transform:uppercase;display:inline-block;letter-spacing:.3px}
@@ -1110,6 +1124,7 @@ text-transform:uppercase;display:inline-block;letter-spacing:.3px}
 .b-off{background:#fee2e2;color:#b91c1c;border:1px solid #fecaca}
 .b-plan{background:#eef2ff;color:#4338ca;border:1px solid #c7d2fe}
 .b-exp{background:#fef3c7;color:#b45309;border:1px solid #fde68a}
+.b-custom{background:#f3e8ff;color:#7e22ce;border:1px solid #e9d5ff;font-size:9px;padding:2px 6px}
 
 .usage-bar{width:84px;height:6px;background:#e2e8f0;border-radius:999px;
 overflow:hidden;display:inline-block;vertical-align:middle;margin-right:6px}
@@ -1184,12 +1199,14 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
     <div class="panel-head">
       <div>
         <h2>🔑 API Key Management</h2>
-        <div class="desc">Provision, upgrade, rotate, suspend, and export client access keys.</div>
+        <div class="desc">Generate auto or custom API keys, upgrade plans, rotate, suspend, and export.</div>
       </div>
     </div>
     <div class="grid">
       <div class="field"><label>Client / Label</label>
         <input id="k-label" placeholder="e.g. client-bot-01"></div>
+      <div class="field"><label>Custom Key (Optional)</label>
+        <input id="k-custom" placeholder="Leave blank for auto rdx_..."></div>
       <div class="field"><label>Subscription Plan</label>
         <select id="k-plan" onchange="syncPlanLimit()">
           <option value="free">Free — 100 req/day</option>
@@ -1299,7 +1316,7 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
       </div>
     </div>
     <div class="grid">
-      <div class="field"><label>X-API-Key</label><input id="t-key" placeholder="rdx_..."></div>
+      <div class="field"><label>X-API-Key</label><input id="t-key" placeholder="Enter auto or custom key..."></div>
       <div class="field"><label>Registration Number</label><input id="t-vehicle" value="TN59BA9297"></div>
     </div>
     <div class="row"><button class="btn btn-success" onclick="testApi()">🚀 Execute Request</button></div>
@@ -1399,7 +1416,7 @@ function renderKeyBanner(title, rawKey) {
       <button type="button" class="btn btn-success btn-sm" data-key="${esc(rawKey)}" onclick="copyKeyFromBtn(this)">📋 Copy Key</button>
     </div></div>`;
   const tKey = document.getElementById('t-key');
-  if (tKey && !tKey.value) tKey.value = rawKey;
+  if (tKey) tKey.value = rawKey;
 }
 
 function switchTab(id, el) {
@@ -1456,9 +1473,10 @@ function renderKeys() {
       ? '<span class="badge b-exp">EXPIRED</span>'
       : `<span style="font-size:12px;font-family:'JetBrains Mono',monospace">${esc(String(k.expires_at).slice(0,10))}</span>`;
     const isActive = k.active === '1' && !exp;
+    const customTag = k.custom === '1' ? '<span class="badge b-custom">CUSTOM</span>' : '';
     return `<tr>
       <td class="checkbox-col"><input type="checkbox" class="key-cb" data-id="${esc(k.id)}"></td>
-      <td><div class="k-label">${esc(k.label)}</div><div class="k-id">ID: ${esc(k.id)}</div></td>
+      <td><div class="k-label">${esc(k.label)} ${customTag}</div><div class="k-id">ID: ${esc(k.id)}</div></td>
       <td><span class="badge b-plan">${esc(k.plan)}</span></td>
       <td><span class="badge ${isActive?'b-on':'b-off'}">${exp?'EXPIRED':k.active==='1'?'ACTIVE':'DISABLED'}</span></td>
       <td><div class="usage-bar"><div class="usage-fill ${cls}" style="width:${pct}%"></div></div>
@@ -1493,8 +1511,10 @@ async function loadKeys() {
 async function createKey() {
   const label = document.getElementById('k-label').value.trim();
   if (!label) return toast('Client label is required', 'err');
+  const custom_key = document.getElementById('k-custom').value.trim();
   const body = {
     label,
+    custom_key,
     plan: document.getElementById('k-plan').value,
     daily_limit: Math.max(1, parseInt(document.getElementById('k-limit').value, 10) || 100),
     days: Math.max(0, parseInt(document.getElementById('k-days').value, 10) || 0),
@@ -1507,9 +1527,15 @@ async function createKey() {
   });
   const d = await res.json();
   if (!res.ok) return toast(d.error || 'Failed to create key', 'err');
-  renderKeyBanner('✅ API Key Generated (Save it now — shown only once):', d.key);
-  toast('New API key created ✓', 'ok');
+  renderKeyBanner(
+    custom_key
+      ? '✅ Custom API Key Created (Save it now — shown only once):'
+      : '✅ API Key Generated (Save it now — shown only once):',
+    d.key
+  );
+  toast(custom_key ? 'Custom key created ✓' : 'New API key created ✓', 'ok');
   document.getElementById('k-label').value = '';
+  document.getElementById('k-custom').value = '';
   document.getElementById('k-notes').value = '';
   loadKeys();
   loadStats();
@@ -1549,8 +1575,13 @@ async function toggleKey(id, active) {
 }
 
 async function rotateKey(id, label) {
-  if (!confirm(`Rotate secret for "${label}"?\nThe old key will stop working immediately.`)) return;
-  const res = await fetch('/admin/api/keys/' + encodeURIComponent(id) + '/rotate', {method: 'POST'});
+  const customNew = prompt(`Rotate secret for "${label}"\n\nEnter new custom key (or leave blank for random rdx_...):`, '');
+  if (customNew === null) return;
+  const res = await fetch('/admin/api/keys/' + encodeURIComponent(id) + '/rotate', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({custom_key: customNew.trim()})
+  });
   const d = await res.json();
   if (!res.ok) return toast(d.error || 'Rotation failed', 'err');
   renderKeyBanner(`🔄 Key Rotated for "${label}" (Old key revoked):`, d.key);
@@ -1724,6 +1755,7 @@ def api_list_keys():
             "label": d.get("label", ""),
             "plan": d.get("plan", "free"),
             "active": d.get("active", "0"),
+            "custom": d.get("custom", "0"),
             "daily_limit": _safe_int(d.get("daily_limit"), 100, 1),
             "used_today": used,
             "total_requests": _safe_int(d.get("total_requests"), 0, 0),
@@ -1748,7 +1780,11 @@ def api_create_key():
     limit = _safe_int(b.get("daily_limit"), PLAN_LIMITS[plan], 1, 9999999)
     days = _safe_int(b.get("days"), 30, 0, 36500)
     notes = str(b.get("notes") or "").strip()
-    raw, kid = create_key(label, plan, limit, notes, days)
+    custom_key = str(b.get("custom_key") or "").strip() or None
+    try:
+        raw, kid = create_key(label, plan, limit, notes, days, custom_key=custom_key)
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     return jsonify({
         "key": raw,
         "id": kid,
@@ -1803,9 +1839,24 @@ def api_rotate_key(kid):
     d = r.hgetall(f"apikey:{kid}")
     if not d:
         return jsonify({"error": "not found"}), 404
-    new_raw = "rdx_" + secrets.token_urlsafe(24)
-    r.hset(f"apikey:{kid}", "hash", _hash(new_raw))
-    audit("key.rotate", f"{d.get('label', kid)}")
+    b = request.get_json(silent=True) or {}
+    raw_custom = str(b.get("custom_key") or "").strip()
+    if raw_custom:
+        if len(raw_custom) < 4 or len(raw_custom) > 120:
+            return jsonify({"error": "Custom key must be 4 to 120 characters long"}), 400
+        if re.search(r'\s', raw_custom):
+            return jsonify({"error": "Custom key cannot contain spaces"}), 400
+        if lookup_key(raw_custom):
+            return jsonify({"error": "This API key already exists"}), 400
+        new_raw = raw_custom
+    else:
+        new_raw = "rdx_" + secrets.token_urlsafe(24)
+
+    r.hset(f"apikey:{kid}", mapping={
+        "hash": _hash(new_raw),
+        "custom": "1" if raw_custom else "0",
+    })
+    audit("key.rotate", f"{d.get('label', kid)} custom={bool(raw_custom)}")
     tg_notify(f"🔄 Key rotated: <code>{d.get('label', kid)}</code>")
     return jsonify({"key": new_raw, "id": kid, "label": d.get("label", kid)})
 
@@ -1871,7 +1922,7 @@ def api_export_csv():
     out = io.StringIO()
     w = csv.writer(out)
     w.writerow([
-        "id", "label", "plan", "active", "daily_limit", "used_today",
+        "id", "label", "plan", "custom", "active", "daily_limit", "used_today",
         "total_requests", "last_used", "expires_at", "created", "notes"
     ])
     for kid in r.hgetall("apikey_index").keys():
@@ -1882,6 +1933,7 @@ def api_export_csv():
             kid,
             d.get("label", ""),
             d.get("plan", ""),
+            d.get("custom", "0"),
             d.get("active", ""),
             d.get("daily_limit", ""),
             _safe_int(r.get(today(kid)), 0, 0),
@@ -1918,7 +1970,7 @@ def openapi_spec():
                 f"All `/info` requests require an API key in the `X-API-Key` header:\n\n"
                 f"```\nX-API-Key: rdx_your_key_here\n```"
             ),
-            "version": "5.2.0",
+            "version": "5.3.0",
             "contact": {"name": s["telegram"], "url": f"https://t.me/{tg_clean}"},
         },
         "servers": [{"url": "/", "description": "Current deployment"}],
@@ -2005,7 +2057,7 @@ def openapi_spec():
                     "type": "apiKey",
                     "in": "header",
                     "name": "X-API-Key",
-                    "description": "API key obtained from admin panel (starts with `rdx_`)",
+                    "description": "API key obtained from admin panel",
                 }
             },
             "schemas": {
