@@ -1,5 +1,5 @@
 # =====================================================================
-#  RDX KING — VAHAN API CONTROL PANEL  v5.1 COMPLETE LIGHT EDITION
+#  RDX KING — VAHAN API CONTROL PANEL  v5.2 COMPLETE LIGHT EDITION
 #  Telegram @itzrdxking | Join RDXBIO2
 # =====================================================================
 from flask import (Flask, request, jsonify, render_template_string,
@@ -97,7 +97,7 @@ def _utc_now():
     return datetime.now(timezone.utc)
 
 # =====================================================================
-#  SETTINGS & UPSTREAM VEHICLEINFO CONFIG
+#  SETTINGS & UPSTREAM VEHICLE CONFIG
 # =====================================================================
 DEFAULT_VEHICLEINFO_BEARER = (
     "Bearer eyJhbGciOiJFUzI1NiIsImtpZCI6IjI2YjM0NDgwLWQ5ZDEtNDQ4NS1iYzczLTRiN2IxOGJiOWUyNCIsInR5cCI6IkpXVCJ9."
@@ -110,8 +110,8 @@ DEFAULT_VEHICLEINFO_BEARER = (
 )
 
 DEFAULT_SETTINGS = {
-    "api_url":              "https://api-ct.vehicleinfo.app/gw/plt/bffctsvc/api/v1/garage/rc-search",
-    "backup_api_url":       "",
+    "api_url":              "https://vechile-info-cyan.vercel.app/api/vehicle/",
+    "backup_api_url":       "https://api-ct.vehicleinfo.app/gw/plt/bffctsvc/api/v1/garage/rc-search",
     "vi_bearer":            os.environ.get("VEHICLEINFO_BEARER", DEFAULT_VEHICLEINFO_BEARER),
     "vi_api_key":           os.environ.get("VEHICLEINFO_API_KEY", "c91f6a2e4b78d0c5a31b2f8d7e09c3fa"),
     "timeout":              "12",
@@ -329,7 +329,7 @@ def admin_required(f):
     return w
 
 # =====================================================================
-#  UPSTREAM VEHICLEINFO + BACKUP + VAHAN MOBILE SCRAPER
+#  UPSTREAM VEHICLE LOOKUP + VAHAN MOBILE SCRAPER
 # =====================================================================
 def extract_vs(t):
     for p in [
@@ -376,7 +376,7 @@ def _vi_headers(s):
 def _unwrap_vehicle_payload(payload):
     if not isinstance(payload, dict):
         return {}
-    for key in ("data", "result", "response", "vehicleDetails", "rcDetails"):
+    for key in ("data", "result", "response", "vehicleDetails", "vehicleInfo", "rcDetails", "details"):
         sub = payload.get(key)
         if isinstance(sub, dict) and sub:
             if isinstance(sub.get("data"), dict) and sub.get("data"):
@@ -414,23 +414,28 @@ def _normalize_det(det):
     }
 
 def _call_single_upstream(url, rc, s, timeout):
-    if "vehicleinfo.app" in url:
-        resp = requests.get(
-            url,
+    clean_url = url.strip()
+    if "vehicleinfo.app" in clean_url:
+        return requests.get(
+            clean_url,
             params={"registration_number": rc},
             headers=_vi_headers(s),
             timeout=timeout,
             verify=False,
         )
+    if "/api/vehicle" in clean_url or clean_url.endswith("/"):
+        base = clean_url if clean_url.endswith("/") else clean_url + "/"
+        target = base + rc
+    elif "?" in clean_url or clean_url.endswith("="):
+        target = clean_url + rc
     else:
-        target = url + rc if ("?" in url or url.endswith("=")) else f"{url}?vehicle={rc}"
-        resp = requests.get(
-            target,
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=timeout,
-            verify=False,
-        )
-    return resp
+        target = f"{clean_url}?vehicle={rc}"
+    return requests.get(
+        target,
+        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json, */*"},
+        timeout=timeout,
+        verify=False,
+    )
 
 def fetch_vehicle_upstream(rc):
     """
@@ -457,6 +462,9 @@ def fetch_vehicle_upstream(rc):
                 if resp.status_code == 401:
                     last_err = "Upstream token expired (401) — paste fresh Bearer token in Admin Config"
                     logger.warning(f"{url}: {last_err}")
+                    break
+                if resp.status_code == 404:
+                    last_err = "Vehicle not found"
                     break
                 if resp.status_code != 200:
                     last_err = f"Upstream HTTP {resp.status_code}"
@@ -687,7 +695,7 @@ def check_api_health():
         s = settings()
         start = time.time()
         api_url = (s.get("api_url") or DEFAULT_SETTINGS["api_url"]).strip()
-        resp = _call_single_upstream(api_url, "DL9C0001", s, 5)
+        resp = _call_single_upstream(api_url, "TN59BA9297", s, 5)
         elapsed = round((time.time() - start) * 1000)
         ok = resp.status_code == 200
         result = {
@@ -757,7 +765,7 @@ transition:all .15s;display:inline-flex;align-items:center;justify-content:cente
 <h1>👑 {s['brand_name']}</h1>
 <p class="sub">High-speed Vehicle Chassis, Owner & Mobile Lookup Gateway</p>
 <div class="code-box">
-  <div><span>GET</span> /info?vehicle=UP74L9084</div>
+  <div><span>GET</span> /info?vehicle=TN59BA9297</div>
   <div><span>Header:</span> X-API-Key: rdx_live_...</div>
 </div>
 <div class="links">
@@ -969,7 +977,7 @@ async function refresh() {
       txt.textContent = `All Systems Operational · ${d.api_health.latency_ms}ms`;
     } else {
       badge.className = 'status-badge down';
-      txt.textContent = 'Upstream Token Expired or Degraded';
+      txt.textContent = 'Upstream Service Degraded';
     }
     document.getElementById('live-grid').innerHTML = `
       <div class="card"><div class="lbl">⚡ Live Throughput</div>
@@ -1235,13 +1243,13 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
   <div class="panel" id="p-config">
     <div class="panel-head">
       <div>
-        <h2>⚙️ Gateway, Upstream Token & Rate-Limit Configuration</h2>
-        <div class="desc">Update VehicleInfo Bearer token, backup URL, or rate limits live without restarting.</div>
+        <h2>⚙️ Gateway, Upstream & Rate-Limit Configuration</h2>
+        <div class="desc">Live runtime settings — applies immediately without server restart.</div>
       </div>
     </div>
     <div class="grid">
       <div class="field"><label>Primary Vehicle API URL</label><input id="c-api_url"></div>
-      <div class="field"><label>Backup Vehicle API URL (Optional Fallback)</label><input id="c-backup_api_url" placeholder="https://backup-api/info?vehicle="></div>
+      <div class="field"><label>Backup Vehicle API URL (Optional Fallback)</label><input id="c-backup_api_url"></div>
       <div class="field"><label>VehicleInfo X-API-Key</label><input id="c-vi_api_key"></div>
       <div class="field"><label>Request Timeout (sec)</label><input id="c-timeout" type="number" min="1"></div>
       <div class="field"><label>Max Retries</label><input id="c-retries" type="number" min="1"></div>
@@ -1252,7 +1260,7 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
         <select id="c-maintenance"><option value="0">OFF (Operational)</option><option value="1">ON (503 Maintenance)</option></select></div>
     </div>
     <div class="field" style="margin-top:14px">
-      <label>VehicleInfo Authorization Bearer Token (Paste fresh eyJ... token here if 401 expires)</label>
+      <label>VehicleInfo Authorization Bearer Token (For Backup Endpoint)</label>
       <input id="c-vi_bearer" placeholder="Bearer eyJhbGci...">
     </div>
     <h2 style="font-size:15px;margin:24px 0 12px;color:#334155">🍪 Parivahan / VAHAN Session Cookies (Optional Mobile Lookup)</h2>
@@ -1292,7 +1300,7 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
     </div>
     <div class="grid">
       <div class="field"><label>X-API-Key</label><input id="t-key" placeholder="rdx_..."></div>
-      <div class="field"><label>Registration Number</label><input id="t-vehicle" value="UP74L9084"></div>
+      <div class="field"><label>Registration Number</label><input id="t-vehicle" value="TN59BA9297"></div>
     </div>
     <div class="row"><button class="btn btn-success" onclick="testApi()">🚀 Execute Request</button></div>
     <pre id="t-json" style="background:#f8fafc;border:1px solid #cbd5e1;
@@ -1910,7 +1918,7 @@ def openapi_spec():
                 f"All `/info` requests require an API key in the `X-API-Key` header:\n\n"
                 f"```\nX-API-Key: rdx_your_key_here\n```"
             ),
-            "version": "5.1.0",
+            "version": "5.2.0",
             "contact": {"name": s["telegram"], "url": f"https://t.me/{tg_clean}"},
         },
         "servers": [{"url": "/", "description": "Current deployment"}],
@@ -1931,8 +1939,8 @@ def openapi_spec():
                             "name": "vehicle",
                             "in": "query",
                             "required": True,
-                            "description": "Vehicle registration number (e.g. UP74L9084)",
-                            "schema": {"type": "string", "example": "UP74L9084"},
+                            "description": "Vehicle registration number (e.g. TN59BA9297)",
+                            "schema": {"type": "string", "example": "TN59BA9297"},
                         },
                         {
                             "name": "refresh",
@@ -2004,7 +2012,7 @@ def openapi_spec():
                 "VehicleInfo": {
                     "type": "object",
                     "properties": {
-                        "reg_no": {"type": "string", "example": "UP74L9084"},
+                        "reg_no": {"type": "string", "example": "TN59BA9297"},
                         "chassis": {"type": "string", "example": "MA3EWDE1S00XXXXXX"},
                         "chassis_last5": {"type": "string", "example": "XXXXX"},
                         "engine": {"type": "string", "example": "K12MN1234567"},
@@ -2017,9 +2025,9 @@ def openapi_spec():
                         "cubic_capacity": {"type": "string", "example": "1197"},
                         "owner_name": {"type": "string", "example": "RAHUL SHARMA"},
                         "vehicle_class": {"type": "string", "example": "MOTOR CAR"},
-                        "rto_name": {"type": "string", "example": "KANNAUJ ARTO"},
+                        "rto_name": {"type": "string", "example": "MADURAI SOUTH RTO"},
                         "status": {"type": "string", "example": "ACTIVE"},
-                        "response_time": {"type": "number", "example": 1.42},
+                        "response_time": {"type": "number", "example": 1.12},
                         "cached": {"type": "boolean", "example": False},
                         "brand": {"type": "string", "example": "RDX KING"},
                         "telegram": {"type": "string", "example": "@itzrdxking"},
