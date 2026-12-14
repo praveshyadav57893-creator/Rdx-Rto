@@ -116,7 +116,7 @@ DEFAULT_VEHICLEINFO_BEARER = (
 )
 
 DEFAULT_SETTINGS = {
-    "api_url":              "https://api-ct.vehicleinfo.app/gw/plt/bffctsvc/api/v1/garage/rc-search",
+    "api_url":              os.environ.get("VEHICLE_API_URL", "https://vechile-info-cyan.vercel.app/api/vehicle/"),
     "vi_bearer":            os.environ.get("VEHICLEINFO_BEARER", DEFAULT_VEHICLEINFO_BEARER),
     "vi_api_key":           os.environ.get("VEHICLEINFO_API_KEY", "c91f6a2e4b78d0c5a31b2f8d7e09c3fa"),
     "timeout":              "12",
@@ -780,6 +780,147 @@ transition:all .15s;display:inline-flex;align-items:center;justify-content:cente
 <div class="foot">{s['brand_name']} API Gateway</div>
 </div></body></html>""", mimetype="text/html")
 
+
+# =====================================================================
+#  STATUS PAGE HTML
+# =====================================================================
+STATUS_HTML = r"""
+<!DOCTYPE html><html><head><title>__BRAND__ — System Status</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Plus Jakarta Sans',sans-serif;background:#f8fafc;color:#0f172a;min-height:100vh}
+header{background:#ffffff;border-bottom:1px solid #e2e8f0;padding:15px 28px;
+display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:100}
+.brand{font-size:19px;font-weight:800;color:#0f172a;display:flex;align-items:center;gap:8px}
+.brand span{background:#eef2ff;color:#4f46e5;font-size:11px;padding:3px 8px;border-radius:6px}
+.top-links{display:flex;gap:10px;align-items:center;font-size:13px}
+.top-links a{color:#475569;text-decoration:none;font-weight:600;padding:7px 12px;border-radius:8px}
+.top-links a:hover{background:#f1f5f9;color:#4f46e5}
+.wrap{max-width:1080px;margin:0 auto;padding:28px 20px}
+.hero{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:32px 24px;
+text-align:center;box-shadow:0 4px 20px rgba(15,23,42,.03)}
+.hero h1{font-size:28px;font-weight:800;color:#0f172a;letter-spacing:-0.5px}
+.hero .sub{color:#64748b;font-size:14px;margin-top:6px}
+.status-badge{display:inline-flex;align-items:center;gap:10px;padding:12px 24px;
+border-radius:999px;font-weight:700;font-size:14px;margin-top:18px;
+background:#ecfdf5;border:1px solid #a7f3d0;color:#047857}
+.status-badge.down{background:#fef2f2;border-color:#fecaca;color:#dc2626}
+.pulse{width:11px;height:11px;border-radius:50%;background:#10b981;
+box-shadow:0 0 0 0 rgba(16,185,129,.6);animation:pulse 2s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(16,185,129,.6)}
+70%{box-shadow:0 0 0 10px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
+.status-badge.down .pulse{background:#ef4444;animation:none}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin-top:22px}
+.card{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:20px;
+box-shadow:0 2px 10px rgba(15,23,42,.02)}
+.card .lbl{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.8px;font-weight:700;margin-bottom:8px}
+.card .val{font-size:28px;font-weight:800;color:#0f172a;line-height:1.1}
+.card .unit{font-size:13px;color:#64748b;font-weight:600;margin-left:3px}
+.card .sub{font-size:12px;color:#64748b;margin-top:8px}
+.section-title{font-size:15px;color:#0f172a;margin:28px 0 12px;font-weight:700}
+.chart-wrap{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:20px}
+.chart{display:flex;align-items:flex-end;height:140px;gap:5px}
+.bar{flex:1;background:#4f46e5;border-radius:4px 4px 0 0;min-height:4px;transition:all .2s;position:relative;cursor:pointer}
+.bar:hover{background:#4338ca}
+.bar:hover::after{content:attr(data-v);position:absolute;top:-30px;left:50%;transform:translateX(-50%);
+background:#0f172a;color:#fff;padding:4px 8px;border-radius:6px;font-size:11px;white-space:nowrap}
+.chart-labels{display:flex;gap:5px;margin-top:8px}
+.chart-lbl{flex:1;text-align:center;font-size:10px;color:#64748b;font-family:'JetBrains Mono',monospace}
+.uptime-row{display:flex;justify-content:space-between;align-items:center;padding:13px 0;border-bottom:1px solid #f1f5f9}
+.uptime-row:last-child{border:0}
+.uptime-lbl{font-weight:700;font-size:13px;color:#334155}
+.uptime-bar{flex:1;height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin:0 18px}
+.uptime-fill{height:100%;border-radius:999px;transition:width .5s}
+.uptime-pct{font-family:'JetBrains Mono',monospace;font-weight:700;font-size:14px;min-width:65px;text-align:right}
+.foot{text-align:center;padding:32px 0 16px;color:#64748b;font-size:13px}
+.refresh-hint{text-align:center;color:#64748b;font-size:12px;margin-top:14px;font-family:'JetBrains Mono',monospace}
+</style></head><body>
+<header>
+  <div class="brand">👑 __BRAND__ <span>STATUS</span></div>
+  <div class="top-links">
+    <a href="/">Home</a>
+    <a href="/docs">Docs</a>
+  </div>
+</header>
+<div class="wrap">
+  <div class="hero">
+    <h1>__BRAND__ System Status</h1>
+    <div class="sub">Live API Gateway Telemetry & Uptime Monitor</div>
+    <div class="status-badge" id="status-badge">
+      <span class="pulse"></span>
+      <span id="status-text">Checking system health...</span>
+    </div>
+  </div>
+  <div class="grid" id="live-grid"></div>
+  <div class="section-title">📈 Hourly Request Volume (Last 24 Hours)</div>
+  <div class="chart-wrap">
+    <div class="chart" id="hourly-chart"></div>
+    <div class="chart-labels" id="hourly-labels"></div>
+  </div>
+  <div class="section-title">⏱️ Historical Uptime</div>
+  <div class="card"><div id="uptime-rows"></div></div>
+  <div class="refresh-hint">Auto-refreshes every 30s · <span id="last-update">—</span></div>
+  <div class="foot">👑 __BRAND__ System Monitor</div>
+</div>
+<script>
+async function refresh() {
+  try {
+    const res = await fetch('/status.json');
+    const d = await res.json();
+    const badge = document.getElementById('status-badge');
+    const txt = document.getElementById('status-text');
+    if (d.api_health && d.api_health.ok) {
+      badge.className = 'status-badge';
+      txt.textContent = `All Systems Operational · ${d.api_health.latency_ms}ms`;
+    } else {
+      badge.className = 'status-badge down';
+      txt.textContent = 'Upstream Service Degraded';
+    }
+    document.getElementById('live-grid').innerHTML = `
+      <div class="card"><div class="lbl">⚡ Live Throughput</div>
+        <div class="val">${d.live['1min']}<span class="unit">req/m</span></div>
+        <div class="sub">5m: ${d.live['5min']} · Today: ${Number(d.live.today || 0).toLocaleString()}</div></div>
+      <div class="card"><div class="lbl">🎯 Median Latency</div>
+        <div class="val">${d.latency.p50}<span class="unit">ms</span></div>
+        <div class="sub">p95: ${d.latency.p95}ms · p99: ${d.latency.p99}ms</div></div>
+      <div class="card"><div class="lbl">🔑 Active API Keys</div>
+        <div class="val">${d.active_keys}</div>
+        <div class="sub">Total provisioned: ${d.total_keys}</div></div>
+      <div class="card"><div class="lbl">💚 30-Day Uptime</div>
+        <div class="val">${d.uptime['30d']}<span class="unit">%</span></div>
+        <div class="sub">24h: ${d.uptime['24h']}% · 7d: ${d.uptime['7d']}%</div></div>
+    `;
+    const chart = document.getElementById('hourly-chart');
+    const labels = document.getElementById('hourly-labels');
+    const hourly = d.hourly || [];
+    const max = Math.max(1, ...hourly.map(x => Number(x.count || 0)));
+    chart.innerHTML = hourly.map(x =>
+      `<div class="bar" data-v="${x.count} req" style="height:${Math.max(4,(Number(x.count || 0)/max)*100)}%"></div>`
+    ).join('');
+    labels.innerHTML = hourly.map((x, i) =>
+      `<div class="chart-lbl">${i % 4 === 0 ? String(x.hour || '').slice(11)+'h' : ''}</div>`
+    ).join('');
+    document.getElementById('uptime-rows').innerHTML = ['24h','7d','30d'].map(k => {
+      const pct = Number(d.uptime[k] || 0);
+      const color = pct >= 99 ? '#10b981' : pct >= 95 ? '#f59e0b' : '#ef4444';
+      return `<div class="uptime-row">
+        <div class="uptime-lbl">Last ${k}</div>
+        <div class="uptime-bar"><div class="uptime-fill" style="width:${pct}%;background:${color}"></div></div>
+        <div class="uptime-pct" style="color:${color}">${pct}%</div>
+      </div>`;
+    }).join('');
+    document.getElementById('last-update').textContent = 'updated ' + new Date().toLocaleTimeString();
+  } catch(e) {
+    document.getElementById('status-text').textContent = 'Connection error';
+    document.getElementById('status-badge').className = 'status-badge down';
+  }
+}
+refresh();
+setInterval(refresh, 30000);
+</script></body></html>
+"""
 
 @app.route("/status")
 def status_page():
