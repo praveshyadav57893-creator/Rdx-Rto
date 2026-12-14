@@ -394,17 +394,30 @@ def _pick_first(d, keys):
 def _unwrap_vehicle_payload(payload):
     if not isinstance(payload, dict):
         return {}
-    # Merge top-level and nested dicts so fields split across wrapper & inner object aren't lost
     merged = {}
-    for key in ("data", "result", "response", "vehicleDetails", "rcDetails", "details", "info", "rc_info"):
+    nested_keys = ("data", "result", "response", "vehicle_data", "vehicleDetails", "rcDetails", "details", "info", "rc_info")
+    for key in nested_keys:
         sub = payload.get(key)
         if isinstance(sub, dict) and sub:
-            if isinstance(sub.get("data"), dict) and sub.get("data"):
-                merged.update(sub["data"])
-            else:
-                merged.update(sub)
+            for inner_key in ("vehicle_data", "data", "result", "details"):
+                inner = sub.get(inner_key)
+                if isinstance(inner, dict) and inner:
+                    for ik, iv in inner.items():
+                        if iv is not None and str(iv).strip() != "":
+                            merged.setdefault(ik, iv)
+            for sk, sv in sub.items():
+                if sk not in nested_keys and sv is not None and str(sv).strip() != "":
+                    merged.setdefault(sk, sv)
+
+    rto_sub = merged.get("rtoData") or payload.get("rtoData")
+    if isinstance(rto_sub, dict):
+        if rto_sub.get("rtoName") and not merged.get("rto_name"):
+            merged["rto_name"] = rto_sub.get("rtoName")
+        if rto_sub.get("rtoCode") and not merged.get("rto_code"):
+            merged["rto_code"] = rto_sub.get("rtoCode")
+
     for k, v in payload.items():
-        if k not in ("data", "result", "response", "vehicleDetails", "rcDetails", "details", "info", "rc_info") and v is not None:
+        if k not in nested_keys and v is not None and str(v).strip() != "":
             merged.setdefault(k, v)
     return merged
 
@@ -441,7 +454,6 @@ def fetch_vehicle_upstream(rc):
                 logger.warning(last_err)
                 break
             if resp.status_code != 200:
-                # If path-style URL (e.g. /api/vehicle/<rc>) returns 404, try ?vehicle=<rc> once
                 if resp.status_code == 404 and "vehicleinfo.app" not in api_url and "?" not in api_url and not api_url.endswith("="):
                     alt_target = f"{api_url.rstrip('/')}/?vehicle={rc}" if api_url.endswith("/") else f"{api_url}?vehicle={rc}"
                     alt_resp = requests.get(
@@ -464,6 +476,10 @@ def fetch_vehicle_upstream(rc):
                     continue
 
             payload = resp.json()
+            if isinstance(payload, dict) and payload.get("success") is False and not payload.get("result") and not payload.get("data"):
+                last_err = str(payload.get("message") or payload.get("error") or "Vehicle not found")
+                break
+
             det = _unwrap_vehicle_payload(payload)
             if not isinstance(det, dict) or not det:
                 last_err = "Empty vehicle payload from upstream"
@@ -488,9 +504,9 @@ def fetch_vehicle_upstream(rc):
                 "cubic_capacity": _pick_first(det, ("cubic_capacity", "cubicCapacity", "cc")),
                 "owner_name": _pick_first(det, ("owner_name", "ownerName", "owner")),
                 "vehicle_class": _pick_first(det, ("vehicle_class", "vehicleClass", "vehicle_category", "category")),
-                "rto_name": _pick_first(det, ("rto_name", "rtoName", "rto", "rto_code")),
+                "rto_name": _pick_first(det, ("rto_name", "rtoName", "rto", "regAuthority", "rto_code")),
                 "insurance_validity": _pick_first(det, ("insurance_validity", "insuranceUpto", "insurance_upto")),
-                "fitness_validity": _pick_first(det, ("fitness_validity", "fitnessUpto", "fitness_upto")),
+                "fitness_validity": _pick_first(det, ("fitness_validity", "fitnessUpto", "fitness_upto", "puccValidUpto")),
                 "color": _pick_first(det, ("color", "colour")),
                 "norms_type": _pick_first(det, ("norms_type", "normsDesc", "norms")),
                 "status": _pick_first(det, ("status", "rc_status", "rcStatus")) or "ACTIVE",
