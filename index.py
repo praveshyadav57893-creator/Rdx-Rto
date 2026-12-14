@@ -441,10 +441,27 @@ def fetch_vehicle_upstream(rc):
                 logger.warning(last_err)
                 break
             if resp.status_code != 200:
-                last_err = f"Upstream HTTP {resp.status_code}"
-                logger.warning(f"upstream status={resp.status_code}: {resp.text[:200]}")
-                time.sleep(0.4)
-                continue
+                # If path-style URL (e.g. /api/vehicle/<rc>) returns 404, try ?vehicle=<rc> once
+                if resp.status_code == 404 and "vehicleinfo.app" not in api_url and "?" not in api_url and not api_url.endswith("="):
+                    alt_target = f"{api_url.rstrip('/')}/?vehicle={rc}" if api_url.endswith("/") else f"{api_url}?vehicle={rc}"
+                    alt_resp = requests.get(
+                        alt_target,
+                        headers={"User-Agent": "Mozilla/5.0"},
+                        timeout=timeout,
+                        verify=False,
+                    )
+                    if alt_resp.status_code == 200:
+                        resp = alt_resp
+                    else:
+                        last_err = f"Upstream HTTP {resp.status_code} ({target})"
+                        logger.warning(f"upstream status={resp.status_code} for {target}: {resp.text[:200]}")
+                        time.sleep(0.4)
+                        continue
+                else:
+                    last_err = f"Upstream HTTP {resp.status_code}"
+                    logger.warning(f"upstream status={resp.status_code}: {resp.text[:200]}")
+                    time.sleep(0.4)
+                    continue
 
             payload = resp.json()
             det = _unwrap_vehicle_payload(payload)
