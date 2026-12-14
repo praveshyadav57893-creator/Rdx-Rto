@@ -292,8 +292,25 @@ def _hash(key):
 PLAN_LIMITS = {"free": 100, "basic": 1000, "pro": 10000, "unlimited": 999999}
 
 
-def create_key(label, plan="free", limit=100, notes="", days=None):
-    raw = "rdx_" + secrets.token_urlsafe(24)
+def _key_exists(raw_key):
+    if not raw_key:
+        return False
+    h = _hash(raw_key.strip())
+    for kid in r.hgetall("apikey_index").keys():
+        d = r.hgetall(f"apikey:{kid}")
+        if d and d.get("hash") == h:
+            return True
+    return False
+
+
+def create_key(label, plan="free", limit=100, notes="", days=None, custom_key=""):
+    clean_custom = re.sub(r"\s+", "", str(custom_key or "").strip())
+    if clean_custom:
+        if _key_exists(clean_custom):
+            raise ValueError("API key already exists")
+        raw = clean_custom
+    else:
+        raw = "rdx_" + secrets.token_urlsafe(24)
     kid = secrets.token_hex(8)
     if days is None:
         days = _safe_int(settings().get("default_key_days", 30), 30, 0, 36500)
@@ -882,9 +899,7 @@ def status_page():
     s = settings()
     html = (STATUS_HTML
             .replace("__BRAND__", s["brand_name"])
-            .replace("__TG__", tg_clean)
-            .replace("__TGCLEAN__", tg_clean)
-            .replace("__JOIN__", s["join_link"]))
+)
     return Response(html, mimetype="text/html")
 
 
@@ -1183,6 +1198,8 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
         <input id="k-days" type="number" min="0" value="30"></div>
       <div class="field"><label>Internal Notes</label>
         <input id="k-notes" placeholder="Client ID / Payment ref"></div>
+      <div class="field"><label>Custom Key (Optional — blank = Auto rdx_)</label>
+        <input id="k-custom" placeholder="e.g. RDX-VIP-USER-1"></div>
     </div>
     <div class="row">
       <button class="btn btn-primary" onclick="createKey()">➕ Generate API Key</button>
@@ -1484,7 +1501,8 @@ async function createKey() {
     plan: document.getElementById('k-plan').value,
     daily_limit: Math.max(1, parseInt(document.getElementById('k-limit').value, 10) || 100),
     days: Math.max(0, parseInt(document.getElementById('k-days').value, 10) || 0),
-    notes: document.getElementById('k-notes').value.trim()
+    notes: document.getElementById('k-notes').value.trim(),
+    custom_key: (document.getElementById('k-custom')?.value || '').trim()
   };
   const res = await fetch('/admin/api/keys', {
     method: 'POST',
@@ -1497,6 +1515,7 @@ async function createKey() {
   toast('New API key created ✓', 'ok');
   document.getElementById('k-label').value = '';
   document.getElementById('k-notes').value = '';
+  const kc = document.getElementById('k-custom'); if (kc) kc.value = '';
   loadKeys();
   loadStats();
 }
@@ -1757,7 +1776,11 @@ def api_create_key():
     limit = _safe_int(b.get("daily_limit"), PLAN_LIMITS[plan], 1, 9999999)
     days = _safe_int(b.get("days"), 30, 0, 36500)
     notes = str(b.get("notes") or "").strip()
-    raw, kid = create_key(label, plan, limit, notes, days)
+    custom_key = str(b.get("custom_key") or "").strip()
+    try:
+        raw, kid = create_key(label, plan, limit, notes, days, custom_key=custom_key)
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
     return jsonify({
         "key": raw,
         "id": kid,
@@ -1926,15 +1949,12 @@ def openapi_spec():
             "title": f"{s['brand_name']} — Vehicle Info API",
             "description": (
                 f"REST API for vehicle information and owner mobile lookup.\n\n"
-                f"**Brand:** {s['brand_name']}  \n"
-                f"**Telegram:** [{s['telegram']}](https://t.me/{tg_clean})  \n"
-                f"**Join:** {s['join_link']}\n\n"
+                f"**Brand:** {s['brand_name']}\n\n"
                 f"### Authentication\n"
                 f"All `/info` requests require an API key in the `X-API-Key` header:\n\n"
                 f"```\nX-API-Key: rdx_your_key_here\n```"
             ),
             "version": "6.0.0",
-            "contact": {"name": s["telegram"], "url": f"https://t.me/{tg_clean}"},
         },
         "servers": [{"url": "/", "description": "Current deployment"}],
         "tags": [
