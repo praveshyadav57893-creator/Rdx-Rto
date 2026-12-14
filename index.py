@@ -381,16 +381,32 @@ def _vi_headers(s):
     }
 
 
+def _pick_first(d, keys):
+    if not isinstance(d, dict):
+        return None
+    for k in keys:
+        v = d.get(k)
+        if v is not None and str(v).strip() != "":
+            return v
+    return None
+
+
 def _unwrap_vehicle_payload(payload):
     if not isinstance(payload, dict):
         return {}
-    for key in ("data", "result", "response", "vehicleDetails", "rcDetails"):
+    # Merge top-level and nested dicts so fields split across wrapper & inner object aren't lost
+    merged = {}
+    for key in ("data", "result", "response", "vehicleDetails", "rcDetails", "details", "info", "rc_info"):
         sub = payload.get(key)
         if isinstance(sub, dict) and sub:
             if isinstance(sub.get("data"), dict) and sub.get("data"):
-                return sub["data"]
-            return sub
-    return payload
+                merged.update(sub["data"])
+            else:
+                merged.update(sub)
+    for k, v in payload.items():
+        if k not in ("data", "result", "response", "vehicleDetails", "rcDetails", "details", "info", "rc_info") and v is not None:
+            merged.setdefault(k, v)
+    return merged
 
 
 def fetch_vehicle_upstream(rc):
@@ -437,35 +453,32 @@ def fetch_vehicle_upstream(rc):
                 time.sleep(0.4)
                 continue
 
-            ch = str(
-                det.get("chassis_number")
-                or det.get("chassisNumber")
-                or det.get("chassis")
-                or det.get("chasi_no")
-                or ""
-            ).strip()
+            ch_val = _pick_first(det, (
+                "chassis_number", "chassisNumber", "chassis", "chasi_no", "chassisNo", "chasisNo"
+            ))
+            ch = str(ch_val or "").strip()
             last5 = ch[-5:] if (ch and ch.upper() not in ("N/A", "NULL", "NONE") and len(ch) >= 5) else ""
 
             norm = {
                 "chassis": ch or None,
                 "chassis_last5": last5 or None,
-                "engine": det.get("engine_number") or det.get("engineNumber") or det.get("engine"),
-                "upstream_mobile": det.get("mobile_number") or det.get("mobileNumber") or det.get("mobile"),
-                "manufacturer": det.get("maker_name") or det.get("manufacturer") or det.get("maker"),
-                "vehicle_model": det.get("maker_model") or det.get("model") or det.get("vehicle"),
-                "reg_date": det.get("registration_date") or det.get("regDate") or det.get("reg_date"),
-                "fuel_type": det.get("fuel_type") or det.get("fuelType"),
-                "cubic_capacity": det.get("cubic_capacity") or det.get("cubicCapacity") or det.get("cc"),
-                "owner_name": det.get("owner_name") or det.get("ownerName") or det.get("owner"),
-                "vehicle_class": det.get("vehicle_class") or det.get("vehicleClass") or det.get("vehicle_category"),
-                "rto_name": det.get("rto_name") or det.get("rtoName") or det.get("rto"),
-                "insurance_validity": det.get("insurance_validity") or det.get("insuranceUpto"),
-                "fitness_validity": det.get("fitness_validity") or det.get("fitnessUpto"),
-                "color": det.get("color"),
-                "norms_type": det.get("norms_type") or det.get("normsDesc"),
-                "status": det.get("status") or det.get("rc_status") or "ACTIVE",
+                "engine": _pick_first(det, ("engine_number", "engineNumber", "engine", "engineNo")),
+                "upstream_mobile": _pick_first(det, ("mobile_number", "mobileNumber", "mobile", "phone", "owner_mobile")),
+                "manufacturer": _pick_first(det, ("maker_name", "manufacturer", "maker", "make")),
+                "vehicle_model": _pick_first(det, ("maker_model", "model", "vehicle", "vehicle_model", "model_name")),
+                "reg_date": _pick_first(det, ("registration_date", "regDate", "reg_date", "registrationDate")),
+                "fuel_type": _pick_first(det, ("fuel_type", "fuelType", "fuel")),
+                "cubic_capacity": _pick_first(det, ("cubic_capacity", "cubicCapacity", "cc")),
+                "owner_name": _pick_first(det, ("owner_name", "ownerName", "owner")),
+                "vehicle_class": _pick_first(det, ("vehicle_class", "vehicleClass", "vehicle_category", "category")),
+                "rto_name": _pick_first(det, ("rto_name", "rtoName", "rto", "rto_code")),
+                "insurance_validity": _pick_first(det, ("insurance_validity", "insuranceUpto", "insurance_upto")),
+                "fitness_validity": _pick_first(det, ("fitness_validity", "fitnessUpto", "fitness_upto")),
+                "color": _pick_first(det, ("color", "colour")),
+                "norms_type": _pick_first(det, ("norms_type", "normsDesc", "norms")),
+                "status": _pick_first(det, ("status", "rc_status", "rcStatus")) or "ACTIVE",
             }
-            if last5 or norm["owner_name"] or norm["vehicle_model"] or norm["engine"]:
+            if any(norm.get(k) for k in ("chassis", "engine", "owner_name", "vehicle_model", "manufacturer", "rto_name", "upstream_mobile")):
                 return last5, norm, det, None
 
             last_err = "Vehicle record not found in upstream response"
