@@ -129,6 +129,7 @@ DEFAULT_SETTINGS = {
     "cookie_serverid_135":  "",
     "site_title":           "RDX KING API",
     "brand_name":           "RDX KING",
+    "developer":            "RDX KING",
     "maintenance":          "0",
     "default_key_days":     "30",
 }
@@ -417,8 +418,10 @@ def _unwrap_vehicle_payload(payload):
             merged["rto_code"] = rto_sub.get("rtoCode")
 
     for k, v in payload.items():
-        if k not in nested_keys and v is not None and str(v).strip() != "":
+        if k not in nested_keys and k.lower() not in ("developer", "developer_footer", "credit", "credits") and v is not None and str(v).strip() != "":
             merged.setdefault(k, v)
+    for drop_k in ("developer", "developer_footer", "credit", "credits"):
+        merged.pop(drop_k, None)
     return merged
 
 
@@ -607,6 +610,7 @@ def info():
         out["cached"] = True
         out["response_time"] = round(time.time() - start, 2)
         out["brand"] = s["brand_name"]
+        out["developer"] = s.get("developer") or s["brand_name"]
         return jsonify(out)
 
     last5, norm, raw_det, err_reason = fetch_vehicle_upstream(v)
@@ -658,6 +662,7 @@ def info():
         "response_time": round(time.time() - start, 2),
         "cached": False,
         "brand": s["brand_name"],
+        "developer": s.get("developer") or s["brand_name"],
     }
     cache.set(ck, out, timeout=3600 if mob else 300)
     return jsonify(out)
@@ -1366,6 +1371,7 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
     </div>
     <div class="grid">
       <div class="field"><label>Brand Name</label><input id="c-brand_name"></div>
+      <div class="field"><label>Developer Name</label><input id="c-developer" placeholder="RDX KING"></div>
       <div class="field"><label>Browser Tab Title</label><input id="c-site_title"></div>
     </div>
     <div class="row">
@@ -1723,7 +1729,7 @@ async function saveConfig() {
 
 async function saveBranding() {
   const patch = {};
-  ['brand_name','site_title'].forEach(k => {
+  ['brand_name','developer','site_title'].forEach(k => {
     const el = document.getElementById('c-' + k);
     if (el) patch[k] = el.value;
   });
