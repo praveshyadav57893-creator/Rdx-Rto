@@ -20,156 +20,12 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # =====================================================================
-#  PERSISTENT STORAGE (UPSTASH/REDIS + FILE FALLBACK)
+#  REDIS (SAFE URL + GRACEFUL FALLBACK)
 # =====================================================================
-REDIS_URL = (os.environ.get("UPSTASH_REDIS_URL") or os.environ.get("REDIS_URL") or "").strip().strip('"').strip("'")
-STORE_FILE = os.environ.get("VAHAN_STORE_FILE", "rdx_vahan_store.json")
-_store_lock = threading.Lock()
+REDIS_URL = (os.environ.get("UPSTASH_REDIS_URL") or "").strip().strip('"').strip("'")
 r = None
 STORAGE_MODE = "memory"
-STORAGE_DETAIL = "In-memory fallback"
-
-
-def _load_json_store():
-    if not os.path.exists(STORE_FILE):
-        return {"kv": {}, "hashes": {}, "lists": {}}
-    try:
-        with open(STORE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            return {
-                "kv": dict(data.get("kv") or {}),
-                "hashes": {k: dict(v) for k, v in (data.get("hashes") or {}).items() if isinstance(v, dict)},
-                "lists": {k: list(v) for k, v in (data.get("lists") or {}).items() if isinstance(v, list)},
-            }
-    except Exception as exc:
-        logger.warning(f"Could not read local store {STORE_FILE}: {exc}")
-    return {"kv": {}, "hashes": {}, "lists": {}}
-
-
-def _save_json_store(state):
-    try:
-        tmp_path = STORE_FILE + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(state, f, indent=2)
-        os.replace(tmp_path, STORE_FILE)
-    except Exception as exc:
-        logger.warning(f"Could not write local store {STORE_FILE}: {exc}")
-
-
-class _FileBackedStore:
-    """Durable fallback store backed by JSON disk file so keys survive restarts."""
-
-    def __init__(self):
-        with _store_lock:
-            self._s = _load_json_store()
-
-    def _persist(self):
-        _save_json_store(self._s)
-
-    def get(self, k):
-        with _store_lock:
-            item = self._s["kv"].get(k)
-            if not item:
-                return None
-            exp = item.get("exp")
-            if exp and time.time() > exp:
-                del self._s["kv"][k]
-                self._persist()
-                return None
-            return item.get("v")
-
-    def set(self, k, v, ex=None):
-        with _store_lock:
-            self._s["kv"][k] = {
-                "v": str(v),
-                "exp": (time.time() + float(ex)) if ex else None,
-            }
-            self._persist()
-
-    def setex(self, k, t, v):
-        self.set(k, v, ex=t)
-
-    def delete(self, k):
-        with _store_lock:
-            self._s["kv"].pop(k, None)
-            self._s["hashes"].pop(k, None)
-            self._s["lists"].pop(k, None)
-            self._persist()
-
-    def incr(self, k):
-        with _store_lock:
-            cur_raw = self._s["kv"].get(k, {}).get("v", "0")
-            c = int(float(cur_raw)) + 1
-            exp = self._s["kv"].get(k, {}).get("exp")
-            self._s["kv"][k] = {"v": str(c), "exp": exp}
-            self._persist()
-            return c
-
-    def expire(self, k, t):
-        with _store_lock:
-            if k in self._s["kv"]:
-                self._s["kv"][k]["exp"] = time.time() + float(t)
-                self._persist()
-
-    def keys(self, pat="*"):
-        with _store_lock:
-            all_k = (
-                list(self._s["kv"].keys())
-                + list(self._s["hashes"].keys())
-                + list(self._s["lists"].keys())
-            )
-            return [k for k in set(all_k) if fnmatch.fnmatch(k, pat)]
-
-    def hset(self, n, k=None, v=None, mapping=None):
-        with _store_lock:
-            h = self._s["hashes"].setdefault(n, {})
-            if mapping:
-                for mk, mv in mapping.items():
-                    h[str(mk)] = str(mv)
-            elif k is not None:
-                h[str(k)] = str(v)
-            self._persist()
-
-    def hgetall(self, n):
-        with _store_lock:
-            return dict(self._s["hashes"].get(n, {}))
-
-    def hget(self, n, k):
-        with _store_lock:
-            return self._s["hashes"].get(n, {}).get(str(k))
-
-    def hdel(self, n, k):
-        with _store_lock:
-            if n in self._s["hashes"]:
-                self._s["hashes"][n].pop(str(k), None)
-                self._persist()
-
-    def lpush(self, n, v):
-        with _store_lock:
-            lst = self._s["lists"].setdefault(n, [])
-            lst.insert(0, str(v))
-            self._persist()
-
-    def ltrim(self, n, s, e):
-        with _store_lock:
-            lst = self._s["lists"].get(n)
-            if isinstance(lst, list):
-                if e == -1:
-                    self._s["lists"][n] = lst[s:]
-                else:
-                    self._s["lists"][n] = lst[s:e + 1]
-                self._persist()
-
-    def lrange(self, n, s, e):
-        with _store_lock:
-            lst = self._s["lists"].get(n, [])
-            return list(lst[s:] if e == -1 else lst[s:e + 1])
-
-    def llen(self, n):
-        with _store_lock:
-            return len(self._s["lists"].get(n, []))
-
+STORAGE_DETAIL = "In-memory Redis fallback"
 
 if REDIS_URL:
     try:
@@ -183,18 +39,49 @@ if REDIS_URL:
         _client.ping()
         r = _client
         STORAGE_MODE = "redis"
-        STORAGE_DETAIL = "Connected to Redis / Upstash"
+        STORAGE_DETAIL = "Redis connected"
         logger.info("Redis connected")
     except Exception as e:
-        logger.warning(f"Redis connection failed ({e}), falling back to persistent file store ({STORE_FILE})")
-        r = _FileBackedStore()
-        STORAGE_MODE = "file_fallback"
-        STORAGE_DETAIL = f"Redis unavailable; saved to {STORE_FILE}"
-else:
-    r = _FileBackedStore()
-    STORAGE_MODE = "file_fallback"
-    STORAGE_DETAIL = f"No Redis URL set; saved to {STORE_FILE}"
-    logger.warning(f"Using persistent file fallback ({STORE_FILE}). Set UPSTASH_REDIS_URL for multi-instance sync.")
+        logger.warning(f"Redis connection failed ({e}), falling back to in-memory store")
+        r = None
+
+if r is None:
+    _mem = defaultdict(dict)
+    class _MemRedis:
+        def get(self, k): return _mem[k].get("v")
+        def set(self, k, v, ex=None): _mem[k] = {"v": str(v)}
+        def setex(self, k, t, v): _mem[k] = {"v": str(v)}
+        def delete(self, k): _mem.pop(k, None)
+        def incr(self, k):
+            c = int(_mem[k].get("v", 0)) + 1
+            _mem[k]["v"] = str(c)
+            return c
+        def expire(self, k, t): pass
+        def keys(self, pat="*"):
+            return [k for k in _mem if fnmatch.fnmatch(k, pat)]
+        def hset(self, n, k=None, v=None, mapping=None):
+            _mem.setdefault(n, {}).setdefault("v", {})
+            if mapping:
+                for mk, mv in mapping.items():
+                    _mem[n]["v"][mk] = str(mv)
+            elif k is not None:
+                _mem[n]["v"][k] = str(v)
+        def hgetall(self, n): return dict(_mem.get(n, {}).get("v", {}))
+        def hget(self, n, k): return _mem.get(n, {}).get("v", {}).get(k)
+        def hdel(self, n, k): _mem.get(n, {}).get("v", {}).pop(k, None)
+        def lpush(self, n, v):
+            _mem.setdefault(n, {}).setdefault("v", [])
+            _mem[n]["v"].insert(0, str(v))
+        def ltrim(self, n, s, e):
+            if n in _mem and isinstance(_mem[n]["v"], list):
+                _mem[n]["v"] = _mem[n]["v"][s:e+1]
+        def lrange(self, n, s, e):
+            lst = _mem.get(n, {}).get("v", [])
+            return lst[s:] if e == -1 else lst[s:e+1]
+        def llen(self, n):
+            return len(_mem.get(n, {}).get("v", []))
+    r = _MemRedis()
+    logger.warning("Using in-memory Redis (NOT for Render/Vercel prod persistence)")
 
 cache = Cache(app, config={'CACHE_TYPE': 'SimpleCache', 'CACHE_DEFAULT_TIMEOUT': 3600})
 
@@ -1026,10 +913,7 @@ border-radius:8px;text-decoration:none;font-weight:700;font-size:12px;transition
 .logout-btn:hover{background:#ef4444;color:#ffffff}
 
 .wrap{max-width:1380px;margin:0 auto;padding:20px}
-.storage-banner{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
 padding:11px 16px;border-radius:12px;margin-bottom:16px;font-size:12.5px;font-weight:600}
-.st-redis{background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46}
-.st-warn{background:#fffbeb;border:1px solid #fde68a;color:#92400e}
 
 .kpi-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:18px}
 .kpi{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:16px 18px;
@@ -1153,11 +1037,6 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
 </header>
 
 <div class="wrap">
-  <div class="storage-banner st-warn" id="storage-banner">
-    <span id="storage-text">Checking storage persistence...</span>
-    <span style="font-family:'JetBrains Mono',monospace;font-size:11.5px">Tip: Set <b>UPSTASH_REDIS_URL</b> in Render Env so keys never reset on redeploy</span>
-  </div>
-
   <div class="kpi-strip" id="top-kpis">
     <div class="kpi"><div class="k-lbl">Total API Keys</div><div class="k-val" id="kpi-total">—</div><div class="k-sub">Provisioned clients</div></div>
     <div class="kpi"><div class="k-lbl">Active Keys</div><div class="k-val" style="color:#10b981" id="kpi-active">—</div><div class="k-sub">Valid &amp; unexpired</div></div>
@@ -1478,15 +1357,6 @@ async function loadKeys() {
     if (!res.ok) return;
     const d = await res.json();
     ALL_KEYS = Array.isArray(d.keys) ? d.keys : [];
-    const banner = document.getElementById('storage-banner');
-    const stText = document.getElementById('storage-text');
-    if (d.storage_mode === 'redis') {
-      banner.className = 'storage-banner st-redis';
-      stText.textContent = '✅ Persistent Storage: ' + (d.storage_detail || 'Redis connected');
-    } else {
-      banner.className = 'storage-banner st-warn';
-      stText.textContent = '⚠️ Storage Notice: ' + (d.storage_detail || 'Using local file store');
-    }
     renderKeys();
   } catch (e) {
     console.error(e);
