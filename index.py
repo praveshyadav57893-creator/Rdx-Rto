@@ -1,15 +1,15 @@
 # =====================================================================
-#  RDX KING — VAHAN API CONTROL PANEL  v5.3 CUSTOM KEY EDITION
-#  Telegram @itzrdxking | Join RDXBIO2
+#  RDX KING — VAHAN API CONTROL PANEL  v6.0 ENTERPRISE EDITION
 # =====================================================================
 from flask import (Flask, request, jsonify, render_template_string,
                    session, redirect, url_for, Response)
 from flask_caching import Cache
 from markupsafe import Markup
-import requests, re, time, logging, os, secrets, hashlib, json, csv, io, urllib3
+import requests, re, time, logging, os, secrets, hashlib, json, csv, io, threading, urllib3
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from collections import defaultdict
+import fnmatch
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -20,10 +20,156 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # =====================================================================
-#  REDIS (SAFE URL + GRACEFUL FALLBACK)
+#  PERSISTENT STORAGE (UPSTASH/REDIS + FILE FALLBACK)
 # =====================================================================
-REDIS_URL = (os.environ.get("UPSTASH_REDIS_URL") or "").strip().strip('"').strip("'")
+REDIS_URL = (os.environ.get("UPSTASH_REDIS_URL") or os.environ.get("REDIS_URL") or "").strip().strip('"').strip("'")
+STORE_FILE = os.environ.get("VAHAN_STORE_FILE", "rdx_vahan_store.json")
+_store_lock = threading.Lock()
 r = None
+STORAGE_MODE = "memory"
+STORAGE_DETAIL = "In-memory fallback"
+
+
+def _load_json_store():
+    if not os.path.exists(STORE_FILE):
+        return {"kv": {}, "hashes": {}, "lists": {}}
+    try:
+        with open(STORE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return {
+                "kv": dict(data.get("kv") or {}),
+                "hashes": {k: dict(v) for k, v in (data.get("hashes") or {}).items() if isinstance(v, dict)},
+                "lists": {k: list(v) for k, v in (data.get("lists") or {}).items() if isinstance(v, list)},
+            }
+    except Exception as exc:
+        logger.warning(f"Could not read local store {STORE_FILE}: {exc}")
+    return {"kv": {}, "hashes": {}, "lists": {}}
+
+
+def _save_json_store(state):
+    try:
+        tmp_path = STORE_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        os.replace(tmp_path, STORE_FILE)
+    except Exception as exc:
+        logger.warning(f"Could not write local store {STORE_FILE}: {exc}")
+
+
+class _FileBackedStore:
+    """Durable fallback store backed by JSON disk file so keys survive restarts."""
+
+    def __init__(self):
+        with _store_lock:
+            self._s = _load_json_store()
+
+    def _persist(self):
+        _save_json_store(self._s)
+
+    def get(self, k):
+        with _store_lock:
+            item = self._s["kv"].get(k)
+            if not item:
+                return None
+            exp = item.get("exp")
+            if exp and time.time() > exp:
+                del self._s["kv"][k]
+                self._persist()
+                return None
+            return item.get("v")
+
+    def set(self, k, v, ex=None):
+        with _store_lock:
+            self._s["kv"][k] = {
+                "v": str(v),
+                "exp": (time.time() + float(ex)) if ex else None,
+            }
+            self._persist()
+
+    def setex(self, k, t, v):
+        self.set(k, v, ex=t)
+
+    def delete(self, k):
+        with _store_lock:
+            self._s["kv"].pop(k, None)
+            self._s["hashes"].pop(k, None)
+            self._s["lists"].pop(k, None)
+            self._persist()
+
+    def incr(self, k):
+        with _store_lock:
+            cur_raw = self._s["kv"].get(k, {}).get("v", "0")
+            c = int(float(cur_raw)) + 1
+            exp = self._s["kv"].get(k, {}).get("exp")
+            self._s["kv"][k] = {"v": str(c), "exp": exp}
+            self._persist()
+            return c
+
+    def expire(self, k, t):
+        with _store_lock:
+            if k in self._s["kv"]:
+                self._s["kv"][k]["exp"] = time.time() + float(t)
+                self._persist()
+
+    def keys(self, pat="*"):
+        with _store_lock:
+            all_k = (
+                list(self._s["kv"].keys())
+                + list(self._s["hashes"].keys())
+                + list(self._s["lists"].keys())
+            )
+            return [k for k in set(all_k) if fnmatch.fnmatch(k, pat)]
+
+    def hset(self, n, k=None, v=None, mapping=None):
+        with _store_lock:
+            h = self._s["hashes"].setdefault(n, {})
+            if mapping:
+                for mk, mv in mapping.items():
+                    h[str(mk)] = str(mv)
+            elif k is not None:
+                h[str(k)] = str(v)
+            self._persist()
+
+    def hgetall(self, n):
+        with _store_lock:
+            return dict(self._s["hashes"].get(n, {}))
+
+    def hget(self, n, k):
+        with _store_lock:
+            return self._s["hashes"].get(n, {}).get(str(k))
+
+    def hdel(self, n, k):
+        with _store_lock:
+            if n in self._s["hashes"]:
+                self._s["hashes"][n].pop(str(k), None)
+                self._persist()
+
+    def lpush(self, n, v):
+        with _store_lock:
+            lst = self._s["lists"].setdefault(n, [])
+            lst.insert(0, str(v))
+            self._persist()
+
+    def ltrim(self, n, s, e):
+        with _store_lock:
+            lst = self._s["lists"].get(n)
+            if isinstance(lst, list):
+                if e == -1:
+                    self._s["lists"][n] = lst[s:]
+                else:
+                    self._s["lists"][n] = lst[s:e + 1]
+                self._persist()
+
+    def lrange(self, n, s, e):
+        with _store_lock:
+            lst = self._s["lists"].get(n, [])
+            return list(lst[s:] if e == -1 else lst[s:e + 1])
+
+    def llen(self, n):
+        with _store_lock:
+            return len(self._s["lists"].get(n, []))
+
 
 if REDIS_URL:
     try:
@@ -36,51 +182,22 @@ if REDIS_URL:
         )
         _client.ping()
         r = _client
+        STORAGE_MODE = "redis"
+        STORAGE_DETAIL = "Connected to Redis / Upstash"
         logger.info("Redis connected")
     except Exception as e:
-        logger.warning(f"Redis connection failed ({e}), falling back to in-memory store")
-        r = None
-
-if r is None:
-    _mem = defaultdict(dict)
-    class _MemRedis:
-        def get(self, k): return _mem[k].get("v")
-        def set(self, k, v, ex=None): _mem[k] = {"v": str(v)}
-        def setex(self, k, t, v): _mem[k] = {"v": str(v)}
-        def delete(self, k): _mem.pop(k, None)
-        def incr(self, k):
-            c = int(_mem[k].get("v", 0)) + 1
-            _mem[k]["v"] = str(c)
-            return c
-        def expire(self, k, t): pass
-        def keys(self, pat="*"):
-            import fnmatch
-            return [k for k in _mem if fnmatch.fnmatch(k, pat)]
-        def hset(self, n, k=None, v=None, mapping=None):
-            _mem.setdefault(n, {}).setdefault("v", {})
-            if mapping:
-                for mk, mv in mapping.items():
-                    _mem[n]["v"][mk] = str(mv)
-            elif k is not None:
-                _mem[n]["v"][k] = str(v)
-        def hgetall(self, n): return dict(_mem.get(n, {}).get("v", {}))
-        def hget(self, n, k): return _mem.get(n, {}).get("v", {}).get(k)
-        def hdel(self, n, k): _mem.get(n, {}).get("v", {}).pop(k, None)
-        def lpush(self, n, v):
-            _mem.setdefault(n, {}).setdefault("v", [])
-            _mem[n]["v"].insert(0, str(v))
-        def ltrim(self, n, s, e):
-            if n in _mem and isinstance(_mem[n]["v"], list):
-                _mem[n]["v"] = _mem[n]["v"][s:e+1]
-        def lrange(self, n, s, e):
-            lst = _mem.get(n, {}).get("v", [])
-            return lst[s:] if e == -1 else lst[s:e+1]
-        def llen(self, n):
-            return len(_mem.get(n, {}).get("v", []))
-    r = _MemRedis()
-    logger.warning("Using in-memory Redis (NOT for Render/Vercel prod persistence)")
+        logger.warning(f"Redis connection failed ({e}), falling back to persistent file store ({STORE_FILE})")
+        r = _FileBackedStore()
+        STORAGE_MODE = "file_fallback"
+        STORAGE_DETAIL = f"Redis unavailable; saved to {STORE_FILE}"
+else:
+    r = _FileBackedStore()
+    STORAGE_MODE = "file_fallback"
+    STORAGE_DETAIL = f"No Redis URL set; saved to {STORE_FILE}"
+    logger.warning(f"Using persistent file fallback ({STORE_FILE}). Set UPSTASH_REDIS_URL for multi-instance sync.")
 
 cache = Cache(app, config={'CACHE_TYPE': 'SimpleCache', 'CACHE_DEFAULT_TIMEOUT': 3600})
+
 
 def _safe_int(val, default, min_val=None, max_val=None):
     try:
@@ -93,11 +210,13 @@ def _safe_int(val, default, min_val=None, max_val=None):
         n = max_val
     return n
 
+
 def _utc_now():
     return datetime.now(timezone.utc)
 
+
 # =====================================================================
-#  SETTINGS & UPSTREAM VEHICLE CONFIG
+#  SETTINGS & UPSTREAM VEHICLEINFO CONFIG
 # =====================================================================
 DEFAULT_VEHICLEINFO_BEARER = (
     "Bearer eyJhbGciOiJFUzI1NiIsImtpZCI6IjI2YjM0NDgwLWQ5ZDEtNDQ4NS1iYzczLTRiN2IxOGJiOWUyNCIsInR5cCI6IkpXVCJ9."
@@ -110,8 +229,7 @@ DEFAULT_VEHICLEINFO_BEARER = (
 )
 
 DEFAULT_SETTINGS = {
-    "api_url":              "https://vechile-info-cyan.vercel.app/api/vehicle/",
-    "backup_api_url":       "https://api-ct.vehicleinfo.app/gw/plt/bffctsvc/api/v1/garage/rc-search",
+    "api_url":              "https://api-ct.vehicleinfo.app/gw/plt/bffctsvc/api/v1/garage/rc-search",
     "vi_bearer":            os.environ.get("VEHICLEINFO_BEARER", DEFAULT_VEHICLEINFO_BEARER),
     "vi_api_key":           os.environ.get("VEHICLEINFO_API_KEY", "c91f6a2e4b78d0c5a31b2f8d7e09c3fa"),
     "timeout":              "12",
@@ -124,11 +242,10 @@ DEFAULT_SETTINGS = {
     "cookie_serverid_135":  "",
     "site_title":           "RDX KING API",
     "brand_name":           "RDX KING",
-    "telegram":             "@itzrdxking",
-    "join_link":            "RDXBIO2",
     "maintenance":          "0",
     "default_key_days":     "30",
 }
+
 
 def settings():
     s = dict(DEFAULT_SETTINGS)
@@ -138,12 +255,14 @@ def settings():
             s[k] = v
     return s
 
+
 def save_settings(patch: dict):
     if not isinstance(patch, dict):
         return
     for k, v in patch.items():
         if k in DEFAULT_SETTINGS and v is not None:
             r.hset("config", k, str(v).strip())
+
 
 # =====================================================================
 #  AUDIT LOG
@@ -162,60 +281,19 @@ def audit(action, detail=""):
     except Exception as e:
         logger.warning(f"audit err: {e}")
 
-# =====================================================================
-#  TELEGRAM NOTIFY
-# =====================================================================
-def tg_notify(text: str):
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat:
-        return
-    try:
-        requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={
-                "chat_id": chat,
-                "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-            },
-            timeout=4,
-        )
-    except Exception as e:
-        logger.warning(f"tg: {e}")
 
 # =====================================================================
-#  API KEY HELPERS (AUTO + CUSTOM KEY SUPPORT)
+#  API KEY HELPERS
 # =====================================================================
 def _hash(key):
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
+
 PLAN_LIMITS = {"free": 100, "basic": 1000, "pro": 10000, "unlimited": 999999}
 
-def lookup_key(raw):
-    if not raw or not isinstance(raw, str):
-        return None
-    h = _hash(raw.strip())
-    for kid in r.hgetall("apikey_index").keys():
-        d = r.hgetall(f"apikey:{kid}")
-        if d and d.get("hash") == h:
-            return kid, d
-    return None
 
-def create_key(label, plan="free", limit=100, notes="", days=None, custom_key=None):
-    raw_custom = (custom_key or "").strip()
-    if raw_custom:
-        if len(raw_custom) < 4 or len(raw_custom) > 120:
-            raise ValueError("Custom key must be 4 to 120 characters long")
-        if re.search(r'\s', raw_custom):
-            raise ValueError("Custom key cannot contain spaces")
-        raw = raw_custom
-    else:
-        raw = "rdx_" + secrets.token_urlsafe(24)
-
-    if lookup_key(raw):
-        raise ValueError("This API key already exists — choose a different key")
-
+def create_key(label, plan="free", limit=100, notes="", days=None):
+    raw = "rdx_" + secrets.token_urlsafe(24)
     kid = secrets.token_hex(8)
     if days is None:
         days = _safe_int(settings().get("default_key_days", 30), 30, 0, 36500)
@@ -231,21 +309,26 @@ def create_key(label, plan="free", limit=100, notes="", days=None, custom_key=No
         "daily_limit": str(limit),
         "active": "1",
         "notes": notes,
-        "custom": "1" if raw_custom else "0",
         "created": now_dt.isoformat(),
         "expires_at": expires,
         "last_used": "",
         "total_requests": "0",
     })
     r.hset("apikey_index", kid, label)
-    audit("key.create", f"{label} plan={plan} days={days} custom={bool(raw_custom)}")
-    tg_notify(
-        f"🔑 <b>New API Key</b>\nLabel: <code>{label}</code>\n"
-        f"Type: {'Custom' if raw_custom else 'Auto'}\n"
-        f"Plan: {plan}\nLimit: {limit}/day\n"
-        f"Expires: {expires[:10] if expires else 'never'}"
-    )
+    audit("key.create", f"{label} plan={plan} days={days}")
     return raw, kid
+
+
+def lookup_key(raw):
+    if not raw or not isinstance(raw, str):
+        return None
+    h = _hash(raw.strip())
+    for kid in r.hgetall("apikey_index").keys():
+        d = r.hgetall(f"apikey:{kid}")
+        if d and d.get("hash") == h:
+            return kid, d
+    return None
+
 
 def is_expired(d):
     exp = (d or {}).get("expires_at", "")
@@ -259,8 +342,10 @@ def is_expired(d):
     except Exception:
         return False
 
+
 def today(kid):
     return f"usage:{kid}:{_utc_now().strftime('%Y-%m-%d')}"
+
 
 # =====================================================================
 #  AUTH DECORATORS
@@ -273,23 +358,23 @@ def require_api_key(f):
             return jsonify({
                 "error": "Maintenance mode",
                 "brand": s["brand_name"],
-                "telegram": s["telegram"],
             }), 503
         raw = request.headers.get("X-API-Key") or request.args.get("api_key")
         found = lookup_key(raw)
         if not found:
             return jsonify({
                 "error": "Invalid or missing API key",
-                "hint": "Pass X-API-Key header or api_key query param",
+                "hint": "Pass X-API-Key header",
                 "brand": s["brand_name"],
-                "telegram": s["telegram"],
             }), 401
         kid, d = found
         if is_expired(d):
-            r.hset(f"apikey:{kid}", "active", "0")
-            return jsonify({"error": "API key expired", "telegram": s["telegram"]}), 403
+            return jsonify({
+                "error": "API key expired",
+                "expired_at": d.get("expires_at"),
+            }), 403
         if d.get("active") != "1":
-            return jsonify({"error": "API key disabled", "telegram": s["telegram"]}), 403
+            return jsonify({"error": "API key disabled"}), 403
 
         uk = today(kid)
         used = _safe_int(r.get(uk), 0, 0)
@@ -332,6 +417,7 @@ def require_api_key(f):
         return f(*a, **k)
     return w
 
+
 def admin_required(f):
     @wraps(f)
     def w(*a, **k):
@@ -342,8 +428,9 @@ def admin_required(f):
         return f(*a, **k)
     return w
 
+
 # =====================================================================
-#  UPSTREAM VEHICLE LOOKUP + VAHAN MOBILE SCRAPER
+#  UPSTREAM VEHICLEINFO + VAHAN MOBILE SCRAPER
 # =====================================================================
 def extract_vs(t):
     for p in [
@@ -355,14 +442,16 @@ def extract_vs(t):
             return m.group(1).strip()
     return None
 
+
 def extract_mobile(t):
     for m in re.findall(r'\b([6-9]\d{9})\b', t):
         if not m.startswith(('60', '70')):
             return m
     return None
 
+
 def _vi_headers(s):
-    bearer = (s.get("vi_bearer") or "").strip().strip('"').strip("'")
+    bearer = (s.get("vi_bearer") or "").strip()
     if bearer and not bearer.lower().startswith("bearer "):
         bearer = "Bearer " + bearer
     return {
@@ -387,10 +476,11 @@ def _vi_headers(s):
         "x-tenant-slug": "vehicleinfo",
     }
 
+
 def _unwrap_vehicle_payload(payload):
     if not isinstance(payload, dict):
         return {}
-    for key in ("data", "result", "response", "vehicleDetails", "vehicleInfo", "rcDetails", "details"):
+    for key in ("data", "result", "response", "vehicleDetails", "rcDetails"):
         sub = payload.get(key)
         if isinstance(sub, dict) and sub:
             if isinstance(sub.get("data"), dict) and sub.get("data"):
@@ -398,112 +488,90 @@ def _unwrap_vehicle_payload(payload):
             return sub
     return payload
 
-def _normalize_det(det):
-    ch = str(
-        det.get("chassis_number")
-        or det.get("chassisNumber")
-        or det.get("chassis")
-        or det.get("chasi_no")
-        or ""
-    ).strip()
-    last5 = ch[-5:] if (ch and ch.upper() not in ("N/A", "NULL", "NONE") and len(ch) >= 5) else ""
-    return last5, {
-        "chassis": ch or None,
-        "chassis_last5": last5 or None,
-        "engine": det.get("engine_number") or det.get("engineNumber") or det.get("engine"),
-        "upstream_mobile": det.get("mobile_number") or det.get("mobileNumber") or det.get("mobile"),
-        "manufacturer": det.get("maker_name") or det.get("manufacturer") or det.get("maker"),
-        "vehicle_model": det.get("maker_model") or det.get("model") or det.get("vehicle"),
-        "reg_date": det.get("registration_date") or det.get("regDate") or det.get("reg_date"),
-        "fuel_type": det.get("fuel_type") or det.get("fuelType"),
-        "cubic_capacity": det.get("cubic_capacity") or det.get("cubicCapacity") or det.get("cc"),
-        "owner_name": det.get("owner_name") or det.get("ownerName") or det.get("owner"),
-        "vehicle_class": det.get("vehicle_class") or det.get("vehicleClass") or det.get("vehicle_category"),
-        "rto_name": det.get("rto_name") or det.get("rtoName") or det.get("rto"),
-        "insurance_validity": det.get("insurance_validity") or det.get("insuranceUpto"),
-        "fitness_validity": det.get("fitness_validity") or det.get("fitnessUpto"),
-        "color": det.get("color"),
-        "norms_type": det.get("norms_type") or det.get("normsDesc"),
-        "status": det.get("status") or det.get("rc_status") or "ACTIVE",
-    }
-
-def _call_single_upstream(url, rc, s, timeout):
-    clean_url = url.strip()
-    if "vehicleinfo.app" in clean_url:
-        return requests.get(
-            clean_url,
-            params={"registration_number": rc},
-            headers=_vi_headers(s),
-            timeout=timeout,
-            verify=False,
-        )
-    if "/api/vehicle" in clean_url or clean_url.endswith("/"):
-        base = clean_url if clean_url.endswith("/") else clean_url + "/"
-        target = base + rc
-    elif "?" in clean_url or clean_url.endswith("="):
-        target = clean_url + rc
-    else:
-        target = f"{clean_url}?vehicle={rc}"
-    return requests.get(
-        target,
-        headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json, */*"},
-        timeout=timeout,
-        verify=False,
-    )
 
 def fetch_vehicle_upstream(rc):
-    """
-    Tries primary api_url, then optional backup_api_url.
-    Returns (last5_chassis, normalized_dict, raw_dict, error_reason)
-    """
+    """Returns (last5_chassis, normalized_dict, raw_dict, error_reason)"""
     s = settings()
     retries = _safe_int(s["retries"], 2, 1, 5)
     timeout = _safe_int(s["timeout"], 12, 2, 30)
-    urls = []
-    primary = (s.get("api_url") or DEFAULT_SETTINGS["api_url"]).strip()
-    backup = (s.get("backup_api_url") or "").strip()
-    if primary:
-        urls.append(primary)
-    if backup and backup != primary:
-        urls.append(backup)
-
+    api_url = (s.get("api_url") or DEFAULT_SETTINGS["api_url"]).strip()
     last_err = "Vehicle not found"
 
-    for url in urls:
-        for _ in range(retries):
-            try:
-                resp = _call_single_upstream(url, rc, s, timeout)
-                if resp.status_code == 401:
-                    last_err = "Upstream token expired (401) — paste fresh Bearer token in Admin Config"
-                    logger.warning(f"{url}: {last_err}")
-                    break
-                if resp.status_code == 404:
-                    last_err = "Vehicle not found"
-                    break
-                if resp.status_code != 200:
-                    last_err = f"Upstream HTTP {resp.status_code}"
-                    logger.warning(f"{url} status={resp.status_code}: {resp.text[:200]}")
-                    time.sleep(0.3)
-                    continue
+    for _ in range(retries):
+        try:
+            if "vehicleinfo.app" in api_url:
+                resp = requests.get(
+                    api_url,
+                    params={"registration_number": rc},
+                    headers=_vi_headers(s),
+                    timeout=timeout,
+                    verify=False,
+                )
+            else:
+                target = api_url + rc if ("?" in api_url or api_url.endswith("=")) else f"{api_url}?vehicle={rc}"
+                resp = requests.get(
+                    target,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=timeout,
+                    verify=False,
+                )
 
-                payload = resp.json()
-                det = _unwrap_vehicle_payload(payload)
-                if not isinstance(det, dict) or not det:
-                    last_err = "Empty vehicle payload from upstream"
-                    time.sleep(0.3)
-                    continue
+            if resp.status_code == 401:
+                last_err = "Upstream token expired (401) — update Bearer token in Config"
+                logger.warning(last_err)
+                break
+            if resp.status_code != 200:
+                last_err = f"Upstream HTTP {resp.status_code}"
+                logger.warning(f"upstream status={resp.status_code}: {resp.text[:200]}")
+                time.sleep(0.4)
+                continue
 
-                last5, norm = _normalize_det(det)
-                if last5 or norm["owner_name"] or norm["vehicle_model"] or norm["engine"]:
-                    return last5, norm, det, None
+            payload = resp.json()
+            det = _unwrap_vehicle_payload(payload)
+            if not isinstance(det, dict) or not det:
+                last_err = "Empty vehicle payload from upstream"
+                time.sleep(0.4)
+                continue
 
-                last_err = "Vehicle record not found in upstream response"
-            except Exception as e:
-                last_err = f"Upstream error: {str(e)[:120]}"
-                logger.error(f"upstream ({url}): {e}")
-                time.sleep(0.3)
+            ch = str(
+                det.get("chassis_number")
+                or det.get("chassisNumber")
+                or det.get("chassis")
+                or det.get("chasi_no")
+                or ""
+            ).strip()
+            last5 = ch[-5:] if (ch and ch.upper() not in ("N/A", "NULL", "NONE") and len(ch) >= 5) else ""
+
+            norm = {
+                "chassis": ch or None,
+                "chassis_last5": last5 or None,
+                "engine": det.get("engine_number") or det.get("engineNumber") or det.get("engine"),
+                "upstream_mobile": det.get("mobile_number") or det.get("mobileNumber") or det.get("mobile"),
+                "manufacturer": det.get("maker_name") or det.get("manufacturer") or det.get("maker"),
+                "vehicle_model": det.get("maker_model") or det.get("model") or det.get("vehicle"),
+                "reg_date": det.get("registration_date") or det.get("regDate") or det.get("reg_date"),
+                "fuel_type": det.get("fuel_type") or det.get("fuelType"),
+                "cubic_capacity": det.get("cubic_capacity") or det.get("cubicCapacity") or det.get("cc"),
+                "owner_name": det.get("owner_name") or det.get("ownerName") or det.get("owner"),
+                "vehicle_class": det.get("vehicle_class") or det.get("vehicleClass") or det.get("vehicle_category"),
+                "rto_name": det.get("rto_name") or det.get("rtoName") or det.get("rto"),
+                "insurance_validity": det.get("insurance_validity") or det.get("insuranceUpto"),
+                "fitness_validity": det.get("fitness_validity") or det.get("fitnessUpto"),
+                "color": det.get("color"),
+                "norms_type": det.get("norms_type") or det.get("normsDesc"),
+                "status": det.get("status") or det.get("rc_status") or "ACTIVE",
+            }
+            if last5 or norm["owner_name"] or norm["vehicle_model"] or norm["engine"]:
+                return last5, norm, det, None
+
+            last_err = "Vehicle record not found in upstream response"
+        except Exception as e:
+            last_err = f"Upstream error: {str(e)[:120]}"
+            logger.error(f"upstream: {e}")
+            time.sleep(0.4)
 
     return None, None, None, last_err
+
 
 def fetch_mobile(rc, last5):
     if not last5:
@@ -554,6 +622,7 @@ def fetch_mobile(rc, last5):
         logger.error(f"mobile: {e}")
         return None
 
+
 # =====================================================================
 #  PUBLIC API
 # =====================================================================
@@ -574,19 +643,15 @@ def info():
         out["cached"] = True
         out["response_time"] = round(time.time() - start, 2)
         out["brand"] = s["brand_name"]
-        out["telegram"] = s["telegram"]
-        out["join"] = s["join_link"]
         return jsonify(out)
 
     last5, norm, raw_det, err_reason = fetch_vehicle_upstream(v)
     if not norm:
-        is_auth_or_net = bool(err_reason and ("401" in err_reason or "Upstream error" in err_reason))
-        code = 502 if is_auth_or_net else 404
+        code = 502 if err_reason and "401" in err_reason else 404
         return jsonify({
             "error": err_reason or "Vehicle not found",
             "reg_no": v,
             "brand": s["brand_name"],
-            "telegram": s["telegram"],
             "response_time": round(time.time() - start, 2),
         }), code
 
@@ -620,11 +685,10 @@ def info():
         "response_time": round(time.time() - start, 2),
         "cached": False,
         "brand": s["brand_name"],
-        "telegram": s["telegram"],
-        "join": s["join_link"],
     }
     cache.set(ck, out, timeout=3600 if mob else 300)
     return jsonify(out)
+
 
 # =====================================================================
 #  STATUS MIDDLEWARE
@@ -638,6 +702,7 @@ def _status_middleware():
             pass
         request._status_start = time.time()
 
+
 @app.after_request
 def _status_after(resp):
     if request.path == "/info" and hasattr(request, "_status_start"):
@@ -648,6 +713,7 @@ def _status_after(resp):
         except Exception:
             pass
     return resp
+
 
 # =====================================================================
 #  STATUS HELPERS
@@ -664,6 +730,7 @@ def record_uptime_beat(ok: bool):
     r.incr(f"hourly:{hour}")
     r.expire(f"hourly:{hour}", 86400 * 2)
 
+
 def latency_percentiles():
     raw = r.lrange("latency_samples", 0, 999)
     if not raw:
@@ -679,6 +746,7 @@ def latency_percentiles():
         "count": len(vals),
     }
 
+
 def get_uptime_stats():
     now_dt = _utc_now()
     out = {}
@@ -692,6 +760,7 @@ def get_uptime_stats():
         out[label] = round((ok / total * 100) if total else 100.0, 2)
     return out
 
+
 def get_live_requests():
     now = time.time()
     cur_min = int(now // 60)
@@ -699,6 +768,7 @@ def get_live_requests():
     live_5min = sum(_safe_int(r.get(f"live:{cur_min - i}"), 0, 0) for i in range(5))
     today_total = _safe_int(r.get(f"analytics:{_utc_now().strftime('%Y-%m-%d')}"), 0, 0)
     return {"1min": live_1min, "5min": live_5min, "today": today_total}
+
 
 def check_api_health():
     ck = "health_ping_cache"
@@ -709,7 +779,21 @@ def check_api_health():
         s = settings()
         start = time.time()
         api_url = (s.get("api_url") or DEFAULT_SETTINGS["api_url"]).strip()
-        resp = _call_single_upstream(api_url, "TN59BA9297", s, 5)
+        if "vehicleinfo.app" in api_url:
+            resp = requests.get(
+                api_url,
+                params={"registration_number": "DL9C0001"},
+                headers=_vi_headers(s),
+                timeout=5,
+                verify=False,
+            )
+        else:
+            resp = requests.get(
+                api_url + "DL9C0001",
+                timeout=5,
+                headers={"User-Agent": "RDX-HealthCheck"},
+                verify=False,
+            )
         elapsed = round((time.time() - start) * 1000)
         ok = resp.status_code == 200
         result = {
@@ -728,6 +812,7 @@ def check_api_health():
     cache.set(ck, result, timeout=60)
     return result
 
+
 # =====================================================================
 #  HEALTH + STATUS + ROOT
 # =====================================================================
@@ -738,13 +823,14 @@ def health():
         "status": "ok",
         "brand": settings()["brand_name"],
         "time": _utc_now().isoformat(),
-        "redis": bool(REDIS_URL),
+        "storage_mode": STORAGE_MODE,
+        "redis": STORAGE_MODE == "redis",
     })
+
 
 @app.route("/")
 def root():
     s = settings()
-    tg_clean = s["telegram"].lstrip("@")
     return Response(f"""<!DOCTYPE html><html><head><title>{s['site_title']}</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
@@ -779,7 +865,7 @@ transition:all .15s;display:inline-flex;align-items:center;justify-content:cente
 <h1>👑 {s['brand_name']}</h1>
 <p class="sub">High-speed Vehicle Chassis, Owner & Mobile Lookup Gateway</p>
 <div class="code-box">
-  <div><span>GET</span> /info?vehicle=TN59BA9297</div>
+  <div><span>GET</span> /info?vehicle=DL9C0001</div>
   <div><span>Header:</span> X-API-Key: rdx_live_...</div>
 </div>
 <div class="links">
@@ -787,20 +873,20 @@ transition:all .15s;display:inline-flex;align-items:center;justify-content:cente
   <a href="/status" class="btn btn-green">📊 Live Status</a>
   <a href="/admin/login" class="btn btn-slate">🔐 Admin Panel</a>
 </div>
-<div class="foot">Telegram: <a href="https://t.me/{tg_clean}">{s['telegram']}</a>
-&nbsp;·&nbsp; Channel: <b>{s['join_link']}</b></div>
+<div class="foot">{s['brand_name']} API Gateway</div>
 </div></body></html>""", mimetype="text/html")
+
 
 @app.route("/status")
 def status_page():
     s = settings()
-    tg_clean = s["telegram"].lstrip("@")
     html = (STATUS_HTML
             .replace("__BRAND__", s["brand_name"])
             .replace("__TG__", tg_clean)
             .replace("__TGCLEAN__", tg_clean)
             .replace("__JOIN__", s["join_link"]))
     return Response(html, mimetype="text/html")
+
 
 @app.route("/status.json")
 def status_json():
@@ -823,9 +909,11 @@ def status_json():
         "hourly": hourly,
         "active_keys": active,
         "total_keys": len(keys),
+        "storage_mode": STORAGE_MODE,
         "brand": settings()["brand_name"],
         "time": now_dt.isoformat(),
     })
+
 
 # =====================================================================
 #  LOGIN
@@ -863,9 +951,10 @@ border-radius:10px;font-size:13px;font-weight:600;margin-bottom:18px;text-align:
 <label>Admin Username</label><input name="username" placeholder="Enter username" required>
 <label>Password</label><input name="password" type="password" placeholder="••••••••" required>
 <button type="submit">Sign In to Console →</button></form>
-<div class="foot">Support: <a href="https://t.me/itzrdxking">@itzrdxking</a> · Channel: <b>RDXBIO2</b></div>
+<div class="foot">👑 RDX KING Enterprise Console</div>
 </div></body></html>
 """
+
 
 @app.route("/admin/login", methods=["GET", "POST"])
 def admin_login():
@@ -889,196 +978,68 @@ def admin_login():
         )
     return render_template_string(LOGIN_HTML, ERR=Markup(""))
 
+
 @app.route("/admin/logout")
 def admin_logout():
     session.pop("admin", None)
     return redirect(url_for("admin_login"))
 
-# =====================================================================
-#  STATUS PAGE HTML
-# =====================================================================
-STATUS_HTML = r"""
-<!DOCTYPE html><html><head><title>__BRAND__ — System Status</title>
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
-<style>
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:'Plus Jakarta Sans',sans-serif;background:#f8fafc;color:#0f172a;min-height:100vh}
-header{background:#ffffff;border-bottom:1px solid #e2e8f0;padding:15px 28px;
-display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:100}
-.brand{font-size:19px;font-weight:800;color:#0f172a;display:flex;align-items:center;gap:8px}
-.brand span{background:#eef2ff;color:#4f46e5;font-size:11px;padding:3px 8px;border-radius:6px}
-.top-links{display:flex;gap:10px;align-items:center;font-size:13px}
-.top-links a{color:#475569;text-decoration:none;font-weight:600;padding:7px 12px;border-radius:8px}
-.top-links a:hover{background:#f1f5f9;color:#4f46e5}
-.wrap{max-width:1080px;margin:0 auto;padding:28px 20px}
-.hero{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:32px 24px;
-text-align:center;box-shadow:0 4px 20px rgba(15,23,42,.03)}
-.hero h1{font-size:28px;font-weight:800;color:#0f172a;letter-spacing:-0.5px}
-.hero .sub{color:#64748b;font-size:14px;margin-top:6px}
-.status-badge{display:inline-flex;align-items:center;gap:10px;padding:12px 24px;
-border-radius:999px;font-weight:700;font-size:14px;margin-top:18px;
-background:#ecfdf5;border:1px solid #a7f3d0;color:#047857}
-.status-badge.down{background:#fef2f2;border-color:#fecaca;color:#dc2626}
-.pulse{width:11px;height:11px;border-radius:50%;background:#10b981;
-box-shadow:0 0 0 0 rgba(16,185,129,.6);animation:pulse 2s infinite}
-@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(16,185,129,.6)}
-70%{box-shadow:0 0 0 10px rgba(16,185,129,0)}100%{box-shadow:0 0 0 0 rgba(16,185,129,0)}}
-.status-badge.down .pulse{background:#ef4444;animation:none}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin-top:22px}
-.card{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:20px;
-box-shadow:0 2px 10px rgba(15,23,42,.02)}
-.card .lbl{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.8px;font-weight:700;margin-bottom:8px}
-.card .val{font-size:28px;font-weight:800;color:#0f172a;line-height:1.1}
-.card .unit{font-size:13px;color:#64748b;font-weight:600;margin-left:3px}
-.card .sub{font-size:12px;color:#64748b;margin-top:8px}
-.section-title{font-size:15px;color:#0f172a;margin:28px 0 12px;font-weight:700}
-.chart-wrap{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:20px}
-.chart{display:flex;align-items:flex-end;height:140px;gap:5px}
-.bar{flex:1;background:#4f46e5;border-radius:4px 4px 0 0;min-height:4px;transition:all .2s;position:relative;cursor:pointer}
-.bar:hover{background:#4338ca}
-.bar:hover::after{content:attr(data-v);position:absolute;top:-30px;left:50%;transform:translateX(-50%);
-background:#0f172a;color:#fff;padding:4px 8px;border-radius:6px;font-size:11px;white-space:nowrap;z-index:10}
-.chart-labels{display:flex;gap:5px;margin-top:8px}
-.chart-lbl{flex:1;text-align:center;font-size:10px;color:#64748b;font-family:'JetBrains Mono',monospace}
-.uptime-row{display:flex;justify-content:space-between;align-items:center;padding:13px 0;border-bottom:1px solid #f1f5f9}
-.uptime-row:last-child{border:0}
-.uptime-lbl{font-weight:700;font-size:13px;color:#334155}
-.uptime-bar{flex:1;height:8px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin:0 18px}
-.uptime-fill{height:100%;border-radius:999px;transition:width .5s}
-.uptime-pct{font-family:'JetBrains Mono',monospace;font-weight:700;font-size:14px;min-width:65px;text-align:right}
-.foot{text-align:center;padding:32px 0 16px;color:#64748b;font-size:13px}
-.foot a{color:#4f46e5;text-decoration:none;font-weight:700}
-.refresh-hint{text-align:center;color:#64748b;font-size:12px;margin-top:14px;font-family:'JetBrains Mono',monospace}
-</style></head><body>
-<header>
-  <div class="brand">👑 __BRAND__ <span>STATUS</span></div>
-  <div class="top-links">
-    <a href="/">Home</a>
-    <a href="/docs">Docs</a>
-    <a href="https://t.me/__TG__" target="_blank">Telegram</a>
-  </div>
-</header>
-<div class="wrap">
-  <div class="hero">
-    <h1>__BRAND__ System Status</h1>
-    <div class="sub">Live API Gateway Telemetry & Uptime Monitor</div>
-    <div class="status-badge" id="status-badge">
-      <span class="pulse"></span>
-      <span id="status-text">Checking system health...</span>
-    </div>
-  </div>
-  <div class="grid" id="live-grid"></div>
-  <div class="section-title">📈 Hourly Request Volume (Last 24 Hours)</div>
-  <div class="chart-wrap">
-    <div class="chart" id="hourly-chart"></div>
-    <div class="chart-labels" id="hourly-labels"></div>
-  </div>
-  <div class="section-title">⏱️ Historical Uptime</div>
-  <div class="card"><div id="uptime-rows"></div></div>
-  <div class="refresh-hint">Auto-refreshes every 30s · <span id="last-update">—</span></div>
-  <div class="foot">👑 __BRAND__ · <a href="https://t.me/__TG__">@__TGCLEAN__</a> · Join <b>__JOIN__</b></div>
-</div>
-<script>
-async function refresh() {
-  try {
-    const res = await fetch('/status.json');
-    const d = await res.json();
-    const badge = document.getElementById('status-badge');
-    const txt = document.getElementById('status-text');
-    if (d.api_health && d.api_health.ok) {
-      badge.className = 'status-badge';
-      txt.textContent = `All Systems Operational · ${d.api_health.latency_ms}ms`;
-    } else {
-      badge.className = 'status-badge down';
-      txt.textContent = 'Upstream Service Degraded';
-    }
-    document.getElementById('live-grid').innerHTML = `
-      <div class="card"><div class="lbl">⚡ Live Throughput</div>
-        <div class="val">${d.live['1min']}<span class="unit">req/m</span></div>
-        <div class="sub">5m: ${d.live['5min']} · Today: ${Number(d.live.today || 0).toLocaleString()}</div></div>
-      <div class="card"><div class="lbl">🎯 Median Latency</div>
-        <div class="val">${d.latency.p50}<span class="unit">ms</span></div>
-        <div class="sub">p95: ${d.latency.p95}ms · p99: ${d.latency.p99}ms</div></div>
-      <div class="card"><div class="lbl">🔑 Active API Keys</div>
-        <div class="val">${d.active_keys}</div>
-        <div class="sub">Total provisioned: ${d.total_keys}</div></div>
-      <div class="card"><div class="lbl">💚 30-Day Uptime</div>
-        <div class="val">${d.uptime['30d']}<span class="unit">%</span></div>
-        <div class="sub">24h: ${d.uptime['24h']}% · 7d: ${d.uptime['7d']}%</div></div>
-    `;
-    const chart = document.getElementById('hourly-chart');
-    const labels = document.getElementById('hourly-labels');
-    const hourly = d.hourly || [];
-    const max = Math.max(1, ...hourly.map(x => Number(x.count || 0)));
-    chart.innerHTML = hourly.map(x =>
-      `<div class="bar" data-v="${x.count} req" style="height:${Math.max(4,(Number(x.count || 0)/max)*100)}%"></div>`
-    ).join('');
-    labels.innerHTML = hourly.map((x, i) =>
-      `<div class="chart-lbl">${i % 4 === 0 ? String(x.hour || '').slice(11)+'h' : ''}</div>`
-    ).join('');
-    document.getElementById('uptime-rows').innerHTML = ['24h','7d','30d'].map(k => {
-      const pct = Number(d.uptime[k] || 0);
-      const color = pct >= 99 ? '#10b981' : pct >= 95 ? '#f59e0b' : '#ef4444';
-      return `<div class="uptime-row">
-        <div class="uptime-lbl">Last ${k}</div>
-        <div class="uptime-bar"><div class="uptime-fill" style="width:${pct}%;background:${color}"></div></div>
-        <div class="uptime-pct" style="color:${color}">${pct}%</div>
-      </div>`;
-    }).join('');
-    document.getElementById('last-update').textContent = 'updated ' + new Date().toLocaleTimeString();
-  } catch(e) {
-    document.getElementById('status-text').textContent = 'Connection error';
-    document.getElementById('status-badge').className = 'status-badge down';
-  }
-}
-refresh();
-setInterval(refresh, 30000);
-</script></body></html>
-"""
 
 # =====================================================================
-#  DASHBOARD HTML (WITH CUSTOM API KEY INPUT)
+#  ENTERPRISE DASHBOARD HTML (v6.0)
 # =====================================================================
 DASHBOARD_HTML = r"""
-<!DOCTYPE html><html><head><title>RDX KING — API Control Panel</title>
+<!DOCTYPE html><html><head><title>RDX KING — Enterprise API Control Panel</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:'Plus Jakarta Sans',sans-serif;background:#f8fafc;color:#0f172a;min-height:100vh}
+body{font-family:'Plus Jakarta Sans',sans-serif;background:#f4f6fb;color:#0f172a;min-height:100vh}
 
-header{background:#ffffff;border-bottom:1px solid #e2e8f0;padding:14px 24px;
+header{background:#ffffff;border-bottom:1px solid #e2e8f0;padding:13px 24px;
 display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:100;
-box-shadow:0 1px 3px rgba(15,23,42,.03)}
-.brand{font-size:19px;font-weight:800;color:#0f172a;display:flex;align-items:center;gap:8px;letter-spacing:-0.4px}
-.brand-tag{background:#eef2ff;color:#4f46e5;border:1px solid #c7d2fe;font-size:11px;font-weight:700;padding:2px 8px;border-radius:6px}
+box-shadow:0 1px 4px rgba(15,23,42,.04)}
+.brand{font-size:18px;font-weight:800;color:#0f172a;display:flex;align-items:center;gap:10px;letter-spacing:-0.3px}
+.brand-badge{background:linear-gradient(135deg,#4f46e5,#0284c7);color:#ffffff;font-size:10px;
+font-weight:800;padding:3px 9px;border-radius:999px;letter-spacing:.6px;text-transform:uppercase}
 .top-links{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.nav-pill{color:#475569;text-decoration:none;font-size:13px;font-weight:600;padding:7px 12px;
+.nav-pill{color:#334155;text-decoration:none;font-size:12.5px;font-weight:600;padding:7px 12px;
 border-radius:8px;background:#f8fafc;border:1px solid #e2e8f0;transition:all .15s}
 .nav-pill:hover{background:#eef2ff;color:#4f46e5;border-color:#c7d2fe}
-.logout-btn{background:#ef4444;color:#ffffff;padding:7px 14px;border-radius:8px;
-text-decoration:none;font-weight:700;font-size:12px;box-shadow:0 2px 6px rgba(239,68,68,.25);transition:all .15s}
-.logout-btn:hover{background:#dc2626}
+.logout-btn{background:#fef2f2;color:#dc2626;border:1px solid #fecaca;padding:7px 13px;
+border-radius:8px;text-decoration:none;font-weight:700;font-size:12px;transition:all .15s}
+.logout-btn:hover{background:#ef4444;color:#ffffff}
 
-.wrap{max-width:1360px;margin:0 auto;padding:22px 20px}
-.tabs{display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap;background:#ffffff;
-padding:8px;border-radius:14px;border:1px solid #e2e8f0;box-shadow:0 2px 8px rgba(15,23,42,.02)}
-.tab{padding:9px 16px;background:transparent;border:0;color:#64748b;border-radius:9px;
+.wrap{max-width:1380px;margin:0 auto;padding:20px}
+.storage-banner{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;
+padding:11px 16px;border-radius:12px;margin-bottom:16px;font-size:12.5px;font-weight:600}
+.st-redis{background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46}
+.st-warn{background:#fffbeb;border:1px solid #fde68a;color:#92400e}
+
+.kpi-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:18px}
+.kpi{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:16px 18px;
+box-shadow:0 2px 8px rgba(15,23,42,.02)}
+.kpi .k-lbl{font-size:11px;font-weight:700;color:#64748b;text-transform:uppercase;letter-spacing:.6px}
+.kpi .k-val{font-size:26px;font-weight:800;margin-top:6px;color:#0f172a}
+.kpi .k-sub{font-size:11.5px;color:#64748b;margin-top:4px}
+
+.tabs{display:flex;gap:6px;margin-bottom:18px;flex-wrap:wrap;background:#ffffff;
+padding:7px;border-radius:14px;border:1px solid #e2e8f0;box-shadow:0 2px 8px rgba(15,23,42,.02)}
+.tab{padding:9px 15px;background:transparent;border:0;color:#64748b;border-radius:9px;
 cursor:pointer;font-weight:700;font-size:13px;font-family:'Plus Jakarta Sans',sans-serif;transition:all .15s}
 .tab:hover{color:#0f172a;background:#f1f5f9}
-.tab.active{background:#4f46e5;color:#ffffff;box-shadow:0 4px 12px rgba(79,70,229,.25)}
+.tab.active{background:#4f46e5;color:#ffffff;box-shadow:0 4px 12px rgba(79,70,229,.22)}
 
 .panel{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;
-margin-bottom:18px;display:none;box-shadow:0 4px 20px -5px rgba(15,23,42,.04)}
-.panel.active{display:block;animation:fadeIn .2s ease}
-@keyframes fadeIn{from{opacity:0;transform:translateY(5px)}to{opacity:1;transform:none}}
+margin-bottom:18px;display:none;box-shadow:0 4px 20px -6px rgba(15,23,42,.04)}
+.panel.active{display:block;animation:fadeIn .18s ease}
+@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 .panel-head{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:20px;
 padding-bottom:14px;border-bottom:1px solid #f1f5f9;flex-wrap:wrap;gap:10px}
-.panel h2{font-size:18px;font-weight:800;color:#0f172a;display:flex;align-items:center;gap:8px}
+.panel h2{font-size:18px;font-weight:800;color:#0f172a}
 .panel .desc{color:#64748b;font-size:13px;margin-top:3px}
 
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}
 .field{display:flex;flex-direction:column;gap:6px}
 .field label{font-size:11px;color:#475569;text-transform:uppercase;letter-spacing:.6px;font-weight:700}
 .field input,.field select,.field textarea{padding:10px 13px;background:#f8fafc;
@@ -1087,44 +1048,42 @@ font-family:'JetBrains Mono',monospace;transition:all .15s}
 .field input:focus,.field select:focus{outline:none;background:#ffffff;border-color:#4f46e5;
 box-shadow:0 0 0 3px rgba(79,70,229,.12)}
 
-.btn{padding:10px 16px;border:0;border-radius:9px;font-weight:700;font-size:13px;
+.btn{padding:10px 15px;border:0;border-radius:9px;font-weight:700;font-size:13px;
 cursor:pointer;font-family:'Plus Jakarta Sans',sans-serif;transition:all .15s;
 text-decoration:none;display:inline-flex;align-items:center;justify-content:center;gap:6px}
 .btn:hover{transform:translateY(-1px)}
-.btn:active{transform:translateY(0)}
-.btn-primary{background:#4f46e5;color:#ffffff;box-shadow:0 4px 12px rgba(79,70,229,.25)}
+.btn-primary{background:#4f46e5;color:#ffffff;box-shadow:0 4px 12px rgba(79,70,229,.22)}
 .btn-primary:hover{background:#4338ca}
-.btn-success{background:#10b981;color:#ffffff;box-shadow:0 4px 12px rgba(16,185,129,.25)}
+.btn-success{background:#10b981;color:#ffffff}
 .btn-success:hover{background:#059669}
-.btn-info{background:#0284c7;color:#ffffff;box-shadow:0 4px 12px rgba(2,132,199,.22)}
+.btn-info{background:#0284c7;color:#ffffff}
 .btn-info:hover{background:#0369a1}
-.btn-warning{background:#f59e0b;color:#ffffff;box-shadow:0 4px 12px rgba(245,158,11,.25)}
+.btn-warning{background:#f59e0b;color:#ffffff}
 .btn-warning:hover{background:#d97706}
-.btn-danger{background:#ef4444;color:#ffffff;box-shadow:0 4px 12px rgba(239,68,68,.22)}
+.btn-danger{background:#ef4444;color:#ffffff}
 .btn-danger:hover{background:#dc2626}
 .btn-secondary{background:#f1f5f9;color:#334155;border:1px solid #cbd5e1}
-.btn-secondary:hover{background:#e2e8f0;color:#0f172a}
+.btn-secondary:hover{background:#e2e8f0}
 .btn-sm{padding:6px 10px;font-size:11px;border-radius:7px}
 
 .table-wrap{overflow-x:auto;border:1px solid #e2e8f0;border-radius:12px;margin-top:12px}
 table{width:100%;border-collapse:collapse;font-size:13px;background:#ffffff}
-th{text-align:left;padding:12px 12px;background:#f8fafc;color:#475569;font-size:11px;
+th{text-align:left;padding:12px;background:#f8fafc;color:#475569;font-size:11px;
 text-transform:uppercase;letter-spacing:.6px;font-weight:700;
 border-bottom:1px solid #e2e8f0;cursor:pointer;user-select:none;white-space:nowrap}
 th:hover{color:#4f46e5;background:#f1f5f9}
-td{padding:12px 12px;border-bottom:1px solid #f1f5f9;vertical-align:middle}
+td{padding:12px;border-bottom:1px solid #f1f5f9;vertical-align:middle}
 tr:last-child td{border-bottom:0}
 tr:hover td{background:#f8fafc}
 .k-id{font-family:'JetBrains Mono',monospace;font-size:11px;color:#64748b}
-.k-label{font-weight:700;color:#0f172a;display:flex;align-items:center;gap:6px}
+.k-label{font-weight:700;color:#0f172a}
 
-.badge{padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;
-text-transform:uppercase;display:inline-block;letter-spacing:.3px}
+.badge{padding:4px 10px;border-radius:999px;font-size:10.5px;font-weight:700;
+text-transform:uppercase;display:inline-block;letter-spacing:.35px}
 .b-on{background:#dcfce7;color:#15803d;border:1px solid #bbf7d0}
 .b-off{background:#fee2e2;color:#b91c1c;border:1px solid #fecaca}
 .b-plan{background:#eef2ff;color:#4338ca;border:1px solid #c7d2fe}
 .b-exp{background:#fef3c7;color:#b45309;border:1px solid #fde68a}
-.b-custom{background:#f3e8ff;color:#7e22ce;border:1px solid #e9d5ff;font-size:9px;padding:2px 6px}
 
 .usage-bar{width:84px;height:6px;background:#e2e8f0;border-radius:999px;
 overflow:hidden;display:inline-block;vertical-align:middle;margin-right:6px}
@@ -1137,11 +1096,6 @@ overflow:hidden;display:inline-block;vertical-align:middle;margin-right:6px}
 margin-top:16px;font-family:'JetBrains Mono',monospace;font-size:13px;
 word-break:break-all;color:#065f46;position:relative;box-shadow:0 4px 14px rgba(16,185,129,.1)}
 .newkey .close-x{position:absolute;top:10px;right:14px;cursor:pointer;font-size:16px;color:#047857;font-weight:700}
-
-.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:20px}
-.stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:18px}
-.stat .lbl{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.7px;font-weight:700;margin-bottom:6px}
-.stat .val{font-size:28px;font-weight:800;color:#4f46e5}
 
 .toast{position:fixed;bottom:22px;right:22px;background:#0f172a;color:#ffffff;
 padding:12px 20px;border-radius:10px;font-weight:700;font-size:13px;
@@ -1175,16 +1129,27 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
 </style></head><body>
 
 <header>
-  <div class="brand">👑 RDX KING <span class="brand-tag">CONSOLE</span></div>
+  <div class="brand">👑 RDX KING <span class="brand-badge">ENTERPRISE v6.0</span></div>
   <div class="top-links">
     <a href="/docs" target="_blank" class="nav-pill">📚 Docs</a>
     <a href="/status" target="_blank" class="nav-pill">📊 Status</a>
-    <a href="https://t.me/itzrdxking" target="_blank" class="nav-pill">📱 Telegram</a>
     <a href="/admin/logout" class="logout-btn">Logout</a>
   </div>
 </header>
 
 <div class="wrap">
+  <div class="storage-banner st-warn" id="storage-banner">
+    <span id="storage-text">Checking storage persistence...</span>
+    <span style="font-family:'JetBrains Mono',monospace;font-size:11.5px">Tip: Set <b>UPSTASH_REDIS_URL</b> in Render Env so keys never reset on redeploy</span>
+  </div>
+
+  <div class="kpi-strip" id="top-kpis">
+    <div class="kpi"><div class="k-lbl">Total API Keys</div><div class="k-val" id="kpi-total">—</div><div class="k-sub">Provisioned clients</div></div>
+    <div class="kpi"><div class="k-lbl">Active Keys</div><div class="k-val" style="color:#10b981" id="kpi-active">—</div><div class="k-sub">Valid &amp; unexpired</div></div>
+    <div class="kpi"><div class="k-lbl">Requests Today</div><div class="k-val" style="color:#0284c7" id="kpi-today">—</div><div class="k-sub">UTC daily traffic</div></div>
+    <div class="kpi"><div class="k-lbl">All-Time Hits</div><div class="k-val" style="color:#4f46e5" id="kpi-alltime">—</div><div class="k-sub">Cumulative lookups</div></div>
+  </div>
+
   <div class="tabs">
     <button class="tab active" onclick="switchTab('keys',this)">🔑 API Keys</button>
     <button class="tab" onclick="switchTab('config',this)">⚙️ Configuration</button>
@@ -1199,14 +1164,12 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
     <div class="panel-head">
       <div>
         <h2>🔑 API Key Management</h2>
-        <div class="desc">Generate auto or custom API keys, upgrade plans, rotate, suspend, and export.</div>
+        <div class="desc">Generate keys, renew validity days, adjust plans/quotas, pause/enable, or rotate secrets. Expired keys stay visible so you can renew them anytime.</div>
       </div>
     </div>
     <div class="grid">
       <div class="field"><label>Client / Label</label>
         <input id="k-label" placeholder="e.g. client-bot-01"></div>
-      <div class="field"><label>Custom Key (Optional)</label>
-        <input id="k-custom" placeholder="Leave blank for auto rdx_..."></div>
       <div class="field"><label>Subscription Plan</label>
         <select id="k-plan" onchange="syncPlanLimit()">
           <option value="free">Free — 100 req/day</option>
@@ -1219,7 +1182,7 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
       <div class="field"><label>Validity Days (0 = Lifetime)</label>
         <input id="k-days" type="number" min="0" value="30"></div>
       <div class="field"><label>Internal Notes</label>
-        <input id="k-notes" placeholder="Telegram ID / Payment ref"></div>
+        <input id="k-notes" placeholder="Client ID / Payment ref"></div>
     </div>
     <div class="row">
       <button class="btn btn-primary" onclick="createKey()">➕ Generate API Key</button>
@@ -1260,13 +1223,12 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
   <div class="panel" id="p-config">
     <div class="panel-head">
       <div>
-        <h2>⚙️ Gateway, Upstream & Rate-Limit Configuration</h2>
-        <div class="desc">Live runtime settings — applies immediately without server restart.</div>
+        <h2>⚙️ Gateway, Upstream Token & Rate-Limit Configuration</h2>
+        <div class="desc">Update VehicleInfo Bearer token, upstream URL, or rate limits live without restarting.</div>
       </div>
     </div>
     <div class="grid">
-      <div class="field"><label>Primary Vehicle API URL</label><input id="c-api_url"></div>
-      <div class="field"><label>Backup Vehicle API URL (Optional Fallback)</label><input id="c-backup_api_url"></div>
+      <div class="field"><label>Upstream Vehicle API URL</label><input id="c-api_url"></div>
       <div class="field"><label>VehicleInfo X-API-Key</label><input id="c-vi_api_key"></div>
       <div class="field"><label>Request Timeout (sec)</label><input id="c-timeout" type="number" min="1"></div>
       <div class="field"><label>Max Retries</label><input id="c-retries" type="number" min="1"></div>
@@ -1277,7 +1239,7 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
         <select id="c-maintenance"><option value="0">OFF (Operational)</option><option value="1">ON (503 Maintenance)</option></select></div>
     </div>
     <div class="field" style="margin-top:14px">
-      <label>VehicleInfo Authorization Bearer Token (For Backup Endpoint)</label>
+      <label>VehicleInfo Authorization Bearer Token (Update here if 401 expires)</label>
       <input id="c-vi_bearer" placeholder="Bearer eyJhbGci...">
     </div>
     <h2 style="font-size:15px;margin:24px 0 12px;color:#334155">🍪 Parivahan / VAHAN Session Cookies (Optional Mobile Lookup)</h2>
@@ -1299,8 +1261,6 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
     <div class="grid">
       <div class="field"><label>Brand Name</label><input id="c-brand_name"></div>
       <div class="field"><label>Browser Tab Title</label><input id="c-site_title"></div>
-      <div class="field"><label>Support Telegram Handle</label><input id="c-telegram"></div>
-      <div class="field"><label>Channel / Join Link</label><input id="c-join_link"></div>
     </div>
     <div class="row">
       <button class="btn btn-success" onclick="saveBranding()">💾 Save Branding</button>
@@ -1316,8 +1276,8 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
       </div>
     </div>
     <div class="grid">
-      <div class="field"><label>X-API-Key</label><input id="t-key" placeholder="Enter auto or custom key..."></div>
-      <div class="field"><label>Registration Number</label><input id="t-vehicle" value="TN59BA9297"></div>
+      <div class="field"><label>X-API-Key</label><input id="t-key" placeholder="rdx_..."></div>
+      <div class="field"><label>Registration Number</label><input id="t-vehicle" value="UP74L9084"></div>
     </div>
     <div class="row"><button class="btn btn-success" onclick="testApi()">🚀 Execute Request</button></div>
     <pre id="t-json" style="background:#f8fafc;border:1px solid #cbd5e1;
@@ -1332,8 +1292,7 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
         <div class="desc">Real-time key statistics and 7-day request volume breakdown.</div>
       </div>
     </div>
-    <div class="stat-grid" id="stats-grid"></div>
-    <h3 style="font-size:14px;margin-top:20px;color:#334155">7-Day Request Volume</h3>
+    <h3 style="font-size:14px;margin-top:8px;color:#334155">7-Day Request Volume</h3>
     <div class="chart" id="chart"></div>
     <div id="chart-labels" style="display:flex;gap:10px;margin-top:6px"></div>
   </div>
@@ -1364,7 +1323,7 @@ transform:translateX(-50%);background:#0f172a;color:#fff;padding:4px 8px;border-
     </div>
   </div>
 
-  <div class="tele">👑 RDX KING API Gateway · <a href="https://t.me/itzrdxking">@itzrdxking</a> · Join <b>RDXBIO2</b></div>
+  <div class="tele">👑 RDX KING Enterprise API Gateway</div>
 </div>
 <div class="toast" id="toast"></div>
 
@@ -1416,7 +1375,7 @@ function renderKeyBanner(title, rawKey) {
       <button type="button" class="btn btn-success btn-sm" data-key="${esc(rawKey)}" onclick="copyKeyFromBtn(this)">📋 Copy Key</button>
     </div></div>`;
   const tKey = document.getElementById('t-key');
-  if (tKey) tKey.value = rawKey;
+  if (tKey && !tKey.value) tKey.value = rawKey;
 }
 
 function switchTab(id, el) {
@@ -1473,10 +1432,9 @@ function renderKeys() {
       ? '<span class="badge b-exp">EXPIRED</span>'
       : `<span style="font-size:12px;font-family:'JetBrains Mono',monospace">${esc(String(k.expires_at).slice(0,10))}</span>`;
     const isActive = k.active === '1' && !exp;
-    const customTag = k.custom === '1' ? '<span class="badge b-custom">CUSTOM</span>' : '';
     return `<tr>
       <td class="checkbox-col"><input type="checkbox" class="key-cb" data-id="${esc(k.id)}"></td>
-      <td><div class="k-label">${esc(k.label)} ${customTag}</div><div class="k-id">ID: ${esc(k.id)}</div></td>
+      <td><div class="k-label">${esc(k.label)}</div><div class="k-id">ID: ${esc(k.id)}</div></td>
       <td><span class="badge b-plan">${esc(k.plan)}</span></td>
       <td><span class="badge ${isActive?'b-on':'b-off'}">${exp?'EXPIRED':k.active==='1'?'ACTIVE':'DISABLED'}</span></td>
       <td><div class="usage-bar"><div class="usage-fill ${cls}" style="width:${pct}%"></div></div>
@@ -1485,7 +1443,8 @@ function renderKeys() {
       <td><b>${esc(k.total_requests)}</b></td>
       <td>
         <div style="display:flex;gap:5px;flex-wrap:wrap">
-          <button type="button" class="btn btn-info btn-sm" onclick="upgradeKey('${esc(k.id)}','${esc(k.label)}')" title="Upgrade Plan">⬆ Plan</button>
+          <button type="button" class="btn btn-info btn-sm" onclick="renewKeyDays('${esc(k.id)}','${esc(k.label)}')" title="Extend Validity Days">📅 +Days</button>
+          <button type="button" class="btn btn-primary btn-sm" onclick="upgradeKey('${esc(k.id)}','${esc(k.label)}')" title="Upgrade Plan">⬆ Plan</button>
           <button type="button" class="btn ${k.active==='1'?'btn-warning':'btn-success'} btn-sm" onclick="toggleKey('${esc(k.id)}',${k.active==='1'})">
             ${k.active==='1'?'⏸ Pause':'▶ Enable'}</button>
           <button type="button" class="btn btn-secondary btn-sm" onclick="rotateKey('${esc(k.id)}','${esc(k.label)}')" title="Rotate Secret">🔄 Rotate</button>
@@ -1502,6 +1461,15 @@ async function loadKeys() {
     if (!res.ok) return;
     const d = await res.json();
     ALL_KEYS = Array.isArray(d.keys) ? d.keys : [];
+    const banner = document.getElementById('storage-banner');
+    const stText = document.getElementById('storage-text');
+    if (d.storage_mode === 'redis') {
+      banner.className = 'storage-banner st-redis';
+      stText.textContent = '✅ Persistent Storage: ' + (d.storage_detail || 'Redis connected');
+    } else {
+      banner.className = 'storage-banner st-warn';
+      stText.textContent = '⚠️ Storage Notice: ' + (d.storage_detail || 'Using local file store');
+    }
     renderKeys();
   } catch (e) {
     console.error(e);
@@ -1511,10 +1479,8 @@ async function loadKeys() {
 async function createKey() {
   const label = document.getElementById('k-label').value.trim();
   if (!label) return toast('Client label is required', 'err');
-  const custom_key = document.getElementById('k-custom').value.trim();
   const body = {
     label,
-    custom_key,
     plan: document.getElementById('k-plan').value,
     daily_limit: Math.max(1, parseInt(document.getElementById('k-limit').value, 10) || 100),
     days: Math.max(0, parseInt(document.getElementById('k-days').value, 10) || 0),
@@ -1527,18 +1493,28 @@ async function createKey() {
   });
   const d = await res.json();
   if (!res.ok) return toast(d.error || 'Failed to create key', 'err');
-  renderKeyBanner(
-    custom_key
-      ? '✅ Custom API Key Created (Save it now — shown only once):'
-      : '✅ API Key Generated (Save it now — shown only once):',
-    d.key
-  );
-  toast(custom_key ? 'Custom key created ✓' : 'New API key created ✓', 'ok');
+  renderKeyBanner('✅ API Key Generated (Save it now — shown only once):', d.key);
+  toast('New API key created ✓', 'ok');
   document.getElementById('k-label').value = '';
-  document.getElementById('k-custom').value = '';
   document.getElementById('k-notes').value = '';
   loadKeys();
   loadStats();
+}
+
+async function renewKeyDays(id, label) {
+  const daysInput = prompt(`Set validity days from today for "${label}"\n(Enter 0 for Lifetime, or e.g. 30 for 30 days):`, '30');
+  if (daysInput === null) return;
+  const days = parseInt(daysInput.trim(), 10);
+  if (isNaN(days) || days < 0) return toast('Enter 0 or a positive number of days', 'err');
+  const expires_at = days === 0 ? '' : new Date(Date.now() + days * 86400000).toISOString();
+  const res = await fetch('/admin/api/keys/' + encodeURIComponent(id), {
+    method: 'PATCH',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({expires_at, active: true})
+  });
+  if (!res.ok) return toast('Could not update expiry', 'err');
+  toast(days === 0 ? `"${label}" set to Lifetime` : `"${label}" extended for ${days} days`, 'ok');
+  loadKeys();
 }
 
 async function upgradeKey(id, label) {
@@ -1575,13 +1551,8 @@ async function toggleKey(id, active) {
 }
 
 async function rotateKey(id, label) {
-  const customNew = prompt(`Rotate secret for "${label}"\n\nEnter new custom key (or leave blank for random rdx_...):`, '');
-  if (customNew === null) return;
-  const res = await fetch('/admin/api/keys/' + encodeURIComponent(id) + '/rotate', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({custom_key: customNew.trim()})
-  });
+  if (!confirm(`Rotate secret for "${label}"?\nThe old key will stop working immediately.`)) return;
+  const res = await fetch('/admin/api/keys/' + encodeURIComponent(id) + '/rotate', {method: 'POST'});
   const d = await res.json();
   if (!res.ok) return toast(d.error || 'Rotation failed', 'err');
   renderKeyBanner(`🔄 Key Rotated for "${label}" (Old key revoked):`, d.key);
@@ -1636,7 +1607,7 @@ async function loadConfig() {
 
 async function saveConfig() {
   const patch = {};
-  ['api_url','backup_api_url','vi_api_key','vi_bearer','timeout','retries','rate_min','rate_5min',
+  ['api_url','vi_api_key','vi_bearer','timeout','retries','rate_min','rate_5min',
    'default_key_days','cookie_jsessionid','cookie_serverid_175',
    'cookie_serverid_135','maintenance'].forEach(k => {
     const el = document.getElementById('c-' + k);
@@ -1653,7 +1624,7 @@ async function saveConfig() {
 
 async function saveBranding() {
   const patch = {};
-  ['brand_name','site_title','telegram','join_link'].forEach(k => {
+  ['brand_name','site_title'].forEach(k => {
     const el = document.getElementById('c-' + k);
     if (el) patch[k] = el.value;
   });
@@ -1690,11 +1661,10 @@ async function loadStats() {
     const res = await fetch('/admin/api/stats');
     if (!res.ok) return;
     const d = await res.json();
-    document.getElementById('stats-grid').innerHTML = `
-      <div class="stat"><div class="lbl">Total Keys</div><div class="val">${esc(d.total_keys)}</div></div>
-      <div class="stat"><div class="lbl">Active Keys</div><div class="val" style="color:#10b981">${esc(d.active_keys)}</div></div>
-      <div class="stat"><div class="lbl">Requests Today</div><div class="val" style="color:#0284c7">${esc(d.requests_today)}</div></div>
-      <div class="stat"><div class="lbl">All-Time Hits</div><div class="val" style="color:#0f172a">${esc(d.total_requests)}</div></div>`;
+    document.getElementById('kpi-total').textContent = d.total_keys ?? 0;
+    document.getElementById('kpi-active').textContent = d.active_keys ?? 0;
+    document.getElementById('kpi-today').textContent = d.requests_today ?? 0;
+    document.getElementById('kpi-alltime').textContent = d.total_requests ?? 0;
     const chart = document.getElementById('chart');
     const labels = document.getElementById('chart-labels');
     const days = Array.isArray(d.chart) ? d.chart : [];
@@ -1729,14 +1699,17 @@ async function loadAudit() {
 
 loadKeys();
 loadConfig();
+loadStats();
 setInterval(loadKeys, 15000);
 </script></body></html>
 """
+
 
 @app.route("/admin/dashboard")
 @admin_required
 def admin_dashboard():
     return render_template_string(DASHBOARD_HTML)
+
 
 # =====================================================================
 #  ADMIN JSON APIs
@@ -1755,7 +1728,6 @@ def api_list_keys():
             "label": d.get("label", ""),
             "plan": d.get("plan", "free"),
             "active": d.get("active", "0"),
-            "custom": d.get("custom", "0"),
             "daily_limit": _safe_int(d.get("daily_limit"), 100, 1),
             "used_today": used,
             "total_requests": _safe_int(d.get("total_requests"), 0, 0),
@@ -1765,7 +1737,12 @@ def api_list_keys():
             "created": d.get("created", ""),
         })
     out.sort(key=lambda x: x["created"], reverse=True)
-    return jsonify({"keys": out})
+    return jsonify({
+        "keys": out,
+        "storage_mode": STORAGE_MODE,
+        "storage_detail": STORAGE_DETAIL,
+    })
+
 
 @app.route("/admin/api/keys", methods=["POST"])
 @admin_required
@@ -1780,11 +1757,7 @@ def api_create_key():
     limit = _safe_int(b.get("daily_limit"), PLAN_LIMITS[plan], 1, 9999999)
     days = _safe_int(b.get("days"), 30, 0, 36500)
     notes = str(b.get("notes") or "").strip()
-    custom_key = str(b.get("custom_key") or "").strip() or None
-    try:
-        raw, kid = create_key(label, plan, limit, notes, days, custom_key=custom_key)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    raw, kid = create_key(label, plan, limit, notes, days)
     return jsonify({
         "key": raw,
         "id": kid,
@@ -1793,6 +1766,7 @@ def api_create_key():
         "daily_limit": limit,
         "days": days,
     })
+
 
 @app.route("/admin/api/keys/<kid>", methods=["PATCH"])
 @admin_required
@@ -1806,15 +1780,14 @@ def api_update_key(kid):
     if "daily_limit" in b:
         new_lim = _safe_int(b["daily_limit"], 100, 1, 9999999)
         r.hset(f"apikey:{kid}", "daily_limit", str(new_lim))
-        audit("key.limit", f"{kid} → {new_lim}")
+        audit("key.limit", f"{kid} -> {new_lim}")
     if "plan" in b:
         new_plan = str(b["plan"]).strip().lower()
         r.hset(f"apikey:{kid}", "plan", new_plan)
-        audit("key.upgrade", f"{kid} → {new_plan}")
-        tg_notify(f"⬆ Key upgraded: <code>{kid}</code> → <b>{new_plan}</b>")
+        audit("key.upgrade", f"{kid} -> {new_plan}")
     if "expires_at" in b:
         r.hset(f"apikey:{kid}", "expires_at", str(b["expires_at"] or ""))
-        audit("key.expiry", f"{kid} → {b['expires_at']}")
+        audit("key.expiry", f"{kid} -> {b['expires_at'] or 'lifetime'}")
     if "label" in b and str(b["label"]).strip():
         lbl = str(b["label"]).strip()
         r.hset(f"apikey:{kid}", "label", lbl)
@@ -1823,6 +1796,7 @@ def api_update_key(kid):
         r.hset(f"apikey:{kid}", "notes", str(b["notes"] or ""))
     return jsonify({"ok": True})
 
+
 @app.route("/admin/api/keys/<kid>", methods=["DELETE"])
 @admin_required
 def api_delete_key(kid):
@@ -1830,8 +1804,8 @@ def api_delete_key(kid):
     r.delete(f"apikey:{kid}")
     r.hdel("apikey_index", kid)
     audit("key.delete", label)
-    tg_notify(f"🗑 Key deleted: <code>{label}</code>")
     return jsonify({"ok": True})
+
 
 @app.route("/admin/api/keys/<kid>/rotate", methods=["POST"])
 @admin_required
@@ -1839,31 +1813,17 @@ def api_rotate_key(kid):
     d = r.hgetall(f"apikey:{kid}")
     if not d:
         return jsonify({"error": "not found"}), 404
-    b = request.get_json(silent=True) or {}
-    raw_custom = str(b.get("custom_key") or "").strip()
-    if raw_custom:
-        if len(raw_custom) < 4 or len(raw_custom) > 120:
-            return jsonify({"error": "Custom key must be 4 to 120 characters long"}), 400
-        if re.search(r'\s', raw_custom):
-            return jsonify({"error": "Custom key cannot contain spaces"}), 400
-        if lookup_key(raw_custom):
-            return jsonify({"error": "This API key already exists"}), 400
-        new_raw = raw_custom
-    else:
-        new_raw = "rdx_" + secrets.token_urlsafe(24)
-
-    r.hset(f"apikey:{kid}", mapping={
-        "hash": _hash(new_raw),
-        "custom": "1" if raw_custom else "0",
-    })
-    audit("key.rotate", f"{d.get('label', kid)} custom={bool(raw_custom)}")
-    tg_notify(f"🔄 Key rotated: <code>{d.get('label', kid)}</code>")
+    new_raw = "rdx_" + secrets.token_urlsafe(24)
+    r.hset(f"apikey:{kid}", "hash", _hash(new_raw))
+    audit("key.rotate", f"{d.get('label', kid)}")
     return jsonify({"key": new_raw, "id": kid, "label": d.get("label", kid)})
+
 
 @app.route("/admin/api/config", methods=["GET"])
 @admin_required
 def api_get_config():
     return jsonify(settings())
+
 
 @app.route("/admin/api/config", methods=["PATCH"])
 @admin_required
@@ -1872,6 +1832,7 @@ def api_set_config():
     save_settings(patch)
     audit("config.update", ", ".join(k for k in patch.keys() if k in DEFAULT_SETTINGS))
     return jsonify({"ok": True, "settings": settings()})
+
 
 @app.route("/admin/api/stats")
 @admin_required
@@ -1901,8 +1862,10 @@ def api_stats():
         "active_keys": active,
         "requests_today": today_total,
         "total_requests": total,
+        "storage_mode": STORAGE_MODE,
         "chart": chart,
     })
+
 
 @app.route("/admin/api/audit")
 @admin_required
@@ -1916,13 +1879,14 @@ def api_audit():
             pass
     return jsonify({"entries": out})
 
+
 @app.route("/admin/api/export.csv")
 @admin_required
 def api_export_csv():
     out = io.StringIO()
     w = csv.writer(out)
     w.writerow([
-        "id", "label", "plan", "custom", "active", "daily_limit", "used_today",
+        "id", "label", "plan", "active", "daily_limit", "used_today",
         "total_requests", "last_used", "expires_at", "created", "notes"
     ])
     for kid in r.hgetall("apikey_index").keys():
@@ -1933,7 +1897,6 @@ def api_export_csv():
             kid,
             d.get("label", ""),
             d.get("plan", ""),
-            d.get("custom", "0"),
             d.get("active", ""),
             d.get("daily_limit", ""),
             _safe_int(r.get(today(kid)), 0, 0),
@@ -1950,13 +1913,13 @@ def api_export_csv():
         headers={"Content-Disposition": "attachment; filename=rdx_keys.csv"},
     )
 
+
 # =====================================================================
 #  SWAGGER DOCS
 # =====================================================================
 @app.route("/openapi.json")
 def openapi_spec():
     s = settings()
-    tg_clean = s["telegram"].lstrip("@")
     spec = {
         "openapi": "3.0.3",
         "info": {
@@ -1970,7 +1933,7 @@ def openapi_spec():
                 f"All `/info` requests require an API key in the `X-API-Key` header:\n\n"
                 f"```\nX-API-Key: rdx_your_key_here\n```"
             ),
-            "version": "5.3.0",
+            "version": "6.0.0",
             "contact": {"name": s["telegram"], "url": f"https://t.me/{tg_clean}"},
         },
         "servers": [{"url": "/", "description": "Current deployment"}],
@@ -1991,8 +1954,8 @@ def openapi_spec():
                             "name": "vehicle",
                             "in": "query",
                             "required": True,
-                            "description": "Vehicle registration number (e.g. TN59BA9297)",
-                            "schema": {"type": "string", "example": "TN59BA9297"},
+                            "description": "Vehicle registration number (e.g. UP74L9084)",
+                            "schema": {"type": "string", "example": "UP74L9084"},
                         },
                         {
                             "name": "refresh",
@@ -2057,14 +2020,14 @@ def openapi_spec():
                     "type": "apiKey",
                     "in": "header",
                     "name": "X-API-Key",
-                    "description": "API key obtained from admin panel",
+                    "description": "API key obtained from admin panel (starts with `rdx_`)",
                 }
             },
             "schemas": {
                 "VehicleInfo": {
                     "type": "object",
                     "properties": {
-                        "reg_no": {"type": "string", "example": "TN59BA9297"},
+                        "reg_no": {"type": "string", "example": "UP74L9084"},
                         "chassis": {"type": "string", "example": "MA3EWDE1S00XXXXXX"},
                         "chassis_last5": {"type": "string", "example": "XXXXX"},
                         "engine": {"type": "string", "example": "K12MN1234567"},
@@ -2077,13 +2040,11 @@ def openapi_spec():
                         "cubic_capacity": {"type": "string", "example": "1197"},
                         "owner_name": {"type": "string", "example": "RAHUL SHARMA"},
                         "vehicle_class": {"type": "string", "example": "MOTOR CAR"},
-                        "rto_name": {"type": "string", "example": "MADURAI SOUTH RTO"},
+                        "rto_name": {"type": "string", "example": "KANNAUJ ARTO"},
                         "status": {"type": "string", "example": "ACTIVE"},
-                        "response_time": {"type": "number", "example": 1.12},
+                        "response_time": {"type": "number", "example": 1.42},
                         "cached": {"type": "boolean", "example": False},
                         "brand": {"type": "string", "example": "RDX KING"},
-                        "telegram": {"type": "string", "example": "@itzrdxking"},
-                        "join": {"type": "string", "example": "RDXBIO2"},
                     },
                 },
                 "Error": {
@@ -2127,6 +2088,7 @@ def openapi_spec():
         },
     }
     return jsonify(spec)
+
 
 DOCS_HTML = r"""<!DOCTYPE html><html><head>
 <title>__BRAND__ — API Reference</title>
@@ -2179,11 +2141,13 @@ window.onload = () => {
 </script>
 </body></html>"""
 
+
 @app.route("/docs")
 def docs_page():
     s = settings()
     html = DOCS_HTML.replace("__BRAND__", s["brand_name"])
     return Response(html, mimetype="text/html")
+
 
 # =====================================================================
 #  CRON
@@ -2199,18 +2163,17 @@ def cron_daily():
         d = r.hgetall(f"apikey:{kid}")
         if not d:
             continue
-        if is_expired(d) and d.get("active") == "1":
-            r.hset(f"apikey:{kid}", "active", "0")
+        if is_expired(d):
             expired_count += 1
-            tg_notify(f"⏰ Key expired: <code>{d.get('label', kid)}</code>")
     record_uptime_beat(True)
-    audit("cron.daily", f"expired={expired_count}")
-    logger.info(f"Cron: {expired_count} keys auto-expired")
+    audit("cron.daily", f"expired_count={expired_count}")
+    logger.info(f"Cron: {expired_count} keys currently expired")
     return jsonify({
         "ok": True,
         "expired": expired_count,
         "time": _utc_now().isoformat(),
     })
+
 
 # =====================================================================
 #  VERCEL / GUNICORN ENTRY
