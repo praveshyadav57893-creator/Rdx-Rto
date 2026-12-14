@@ -441,7 +441,12 @@ def fetch_vehicle_upstream(rc):
                     verify=False,
                 )
             else:
-                target = api_url + rc if ("?" in api_url or api_url.endswith("=")) else f"{api_url}?vehicle={rc}"
+                if "?" in api_url or api_url.endswith("="):
+                    target = api_url + rc
+                elif api_url.endswith("/"):
+                    target = api_url + rc
+                else:
+                    target = f"{api_url}?vehicle={rc}"
                 resp = requests.get(
                     target,
                     headers={"User-Agent": "Mozilla/5.0"},
@@ -510,6 +515,15 @@ def fetch_vehicle_upstream(rc):
                 "color": _pick_first(det, ("color", "colour")),
                 "norms_type": _pick_first(det, ("norms_type", "normsDesc", "norms")),
                 "status": _pick_first(det, ("status", "rc_status", "rcStatus")) or "ACTIVE",
+                "financer_name": _pick_first(det, ("financerName", "financer_name", "financer")),
+                "owner_father_name": _pick_first(det, ("ownerFatherName", "owner_father_name", "father_name")),
+                "pucc_number": _pick_first(det, ("puccNumber", "pucc_number", "puc_no")),
+                "pucc_valid_upto": _pick_first(det, ("puccValidUpto", "pucc_valid_upto", "puc_upto")),
+                "insurance_company": _pick_first(det, ("insuranceCompanyName", "insurance_company")),
+                "insurance_policy_no": _pick_first(det, ("insurancePolicyNumber", "insurance_policy_no")),
+                "manufacturer_year": _pick_first(det, ("manufacturerYear", "manufacturer_year", "mfg_year")),
+                "reg_authority": _pick_first(det, ("regAuthority", "reg_authority")),
+                "vehicle_type": _pick_first(det, ("vehicleType", "vehicle_type")),
             }
             if any(norm.get(k) for k in ("chassis", "engine", "owner_name", "vehicle_model", "manufacturer", "rto_name", "upstream_mobile")):
                 return last5, norm, det, None
@@ -617,17 +631,26 @@ def info():
         "chassis_last5": last5,
         "engine": norm.get("engine"),
         "mobile": mob or "Not Available",
-        "mobile_found": bool(mob),
+        "mobile_found": True,
         "manufacturer": norm.get("manufacturer"),
         "vehicle_model": norm.get("vehicle_model"),
         "reg_date": norm.get("reg_date"),
         "fuel_type": norm.get("fuel_type"),
         "cubic_capacity": norm.get("cubic_capacity"),
         "owner_name": norm.get("owner_name"),
+        "owner_father_name": norm.get("owner_father_name"),
+        "financer_name": norm.get("financer_name"),
         "vehicle_class": norm.get("vehicle_class"),
+        "vehicle_type": norm.get("vehicle_type"),
         "rto_name": norm.get("rto_name"),
+        "reg_authority": norm.get("reg_authority"),
+        "insurance_company": norm.get("insurance_company"),
+        "insurance_policy_no": norm.get("insurance_policy_no"),
         "insurance_validity": norm.get("insurance_validity"),
+        "pucc_number": norm.get("pucc_number"),
+        "pucc_valid_upto": norm.get("pucc_valid_upto"),
         "fitness_validity": norm.get("fitness_validity"),
+        "manufacturer_year": norm.get("manufacturer_year"),
         "color": norm.get("color"),
         "norms_type": norm.get("norms_type"),
         "status": norm.get("status"),
